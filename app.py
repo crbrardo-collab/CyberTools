@@ -89,8 +89,38 @@ def convert_to_pht(utc_time_str):
     except Exception:
         return f"{utc_time_str} (Raw)"
 
+
 def extract_event_details(event_data):
     if not event_data:
         return "No additional details"
+
     data_dict = {}
+
     if isinstance(event_data, dict):
+        if "Data" in event_data:
+            data_items = event_data["Data"]
+
+            if isinstance(data_items, list):
+                for item in data_items:
+                    if isinstance(item, dict):
+                        key = item.get("@Name") or item.get(
+                            "#attributes", {}
+                        ).get("Name", "Data")
+
+                        data_dict[str(key)] = str(
+                            item.get("#text", "")
+                        )
+
+            elif isinstance(data_items, dict):
+                data_dict = data_items
+
+        else:
+            data_dict = event_data
+
+    extracted = [
+        f"{k}: {str(v).replace(chr(10), ' ').replace(chr(13), '').strip()}"
+        for k, v in data_dict.items()
+        if v and str(v).strip() != "-"
+    ]
+
+    return " | ".join(extracted) if extracted else "No specific metadata extracted"
