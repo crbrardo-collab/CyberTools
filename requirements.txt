@@ -2,4 +2,4 @@ streamlit>=1.40,<2
 pandas>=2,<3
 requests>=2.32,<3
 evtx>=0.8,<1
-fpdf2>=2.8,<3
+reportlab>=4,<5

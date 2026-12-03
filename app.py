@@ -44,7 +44,7 @@ st.title("🛡️ SOC Triage & Tool")
 try:
     import requests
     import pandas as pd
-    from fpdf import FPDF
+    from reporting import generate_pdf, now_pht
 except ImportError:
     st.error("A required Python package is missing. Check requirements.txt and the Streamlit deployment logs.")
     st.stop()
@@ -160,9 +160,9 @@ def query_abuseipdb(ip, api_key):
         res = requests.get(url, headers=headers, params=params, timeout=10)
         res.raise_for_status()
         data = res.json()["data"]
-        return {"Score": data.get('abuseConfidenceScore', 0), "ISP": data.get('isp', 'N/A')}
+        return {"Score": data.get("abuseConfidenceScore"), "ISP": data.get("isp"), "country": data.get("countryCode"), "usage": data.get("usageType"), "reports": data.get("totalReports")}
     except Exception as e:
-        return {"Score": "Error", "ISP": str(e)}
+        return {"Score": "Error", "ISP": None}
 
 def query_virustotal(target, target_type, api_key):
     try:
@@ -182,9 +182,9 @@ def query_virustotal(target, target_type, api_key):
         res = requests.get(url, headers=headers, timeout=15)
         
         if res.status_code == 404:
-            return {"Malicious": 0, "Suspicious": 0, "Vendors": "Not found in database", "Detections": []}
+            return {"status": "not found", "Malicious": "Unknown", "Suspicious": "Unknown", "Vendors": "Not found in database", "Detections": []}
         if res.status_code == 429:
-            return {"Malicious": "Rate Limited", "Suspicious": "-", "Vendors": "API Quota Exceeded", "Detections": []}
+            return {"status": "rate limited", "Malicious": "Rate Limited", "Suspicious": "-", "Vendors": "API Quota Exceeded", "Detections": []}
             
         res.raise_for_status()
         attributes = res.json()["data"]["attributes"]
@@ -203,13 +203,16 @@ def query_virustotal(target, target_type, api_key):
         
         vendors_str = ", ".join([f"{d['Security Vendor']}: {d['Detection']}" for d in detections]) if detections else "Clean"
         return {
-            "Malicious": stats.get('malicious', 0),
-            "Suspicious": stats.get('suspicious', 0),
+            "status": "ok" if stats else "no analysis stats",
+            "Malicious": stats.get("malicious", "Unknown"),
+            "Suspicious": stats.get("suspicious", "Unknown"),
+            "harmless": stats.get("harmless"), "undetected": stats.get("undetected"),
+            "network": {"asn": attributes.get("asn"), "owner": attributes.get("as_owner"), "country": attributes.get("country")},
             "Vendors": vendors_str,
             "Detections": detections
         }
     except Exception as e:
-        return {"Malicious": "Error", "Suspicious": "Error", "Vendors": str(e), "Detections": []}
+        return {"status": "error", "Malicious": "Error", "Suspicious": "Error", "Vendors": str(e), "Detections": []}
 
 def render_virustotal_results(vt_data):
     with st.container(border=True):
@@ -224,10 +227,10 @@ def render_virustotal_results(vt_data):
             with st.expander("🔎 View Vendor Detection Breakdown", expanded=True):
                 det_df = pd.DataFrame(detections)
                 st.dataframe(det_df, use_container_width=True, hide_index=True)
-        elif vt_data["Malicious"] in ["Error", "Rate Limited"]:
+        elif vt_data.get("status") != "ok":
             st.warning(vt_data["Vendors"])
         else:
-            st.markdown('<span style="background-color:#00c853; color:white; padding:4px 8px; border-radius:4px; font-weight:bold;">✅ Clean across all engines</span><br><br>', unsafe_allow_html=True)
+            st.markdown('<span style="background-color:#00c853; color:white; padding:4px 8px; border-radius:4px; font-weight:bold;">No flags returned; not proof of safety</span><br><br>', unsafe_allow_html=True)
 
 def scan_urlscan_io(url, api_key):
     try:
@@ -307,120 +310,6 @@ def render_otx_results(otx_data):
 # ==============================================================================
 # 5. PDF REPORT GENERATOR
 # ==============================================================================
-class PDFReport(FPDF):
-    def header(self):
-        self.set_font('Helvetica', 'B', 15)
-        self.cell(0, 10, 'SOC Incident Triage & Investigation Report', border=False, align='C')
-        self.ln(12)
-
-    def footer(self):
-        self.set_y(-15)
-        self.set_font('Helvetica', 'I', 8)
-        self.cell(0, 10, f'Page {self.page_no()}', align='C')
-
-def generate_pdf(report_data, evtx_df):
-    pdf = PDFReport()
-    pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    
-    # 1. Executive Summary
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.cell(0, 8, '1. Executive Summary', ln=True)
-    pdf.set_font('Helvetica', '', 10)
-    pdf.cell(0, 6, f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S PHT')}", ln=True)
-    pdf.multi_cell(0, 6, "Automated forensic summary compiling network intelligence, endpoint log telemetry, and MITRE ATT&CK mappings to guide triage and response decisions.")
-    pdf.ln(4)
-
-   # 2. Direct Indicator Telemetry & Threat Context
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.set_text_color(20, 40, 80)
-    pdf.cell(0, 8, '2. Direct Indicator Telemetry & Threat Context', ln=True)
-    pdf.set_text_color(0, 0, 0)
-    pdf.set_font('Helvetica', '', 10)
-    
-    if not report_data["single_iocs"]:
-        pdf.cell(0, 6, "No direct indicators were queried.", ln=True)
-    else:
-        # De-duplicate IOCs based on the Indicator string to keep the report clean
-        seen_iocs = set()
-        unique_iocs = []
-        for item in report_data["single_iocs"]:
-            if item['Indicator'] not in seen_iocs:
-                seen_iocs.add(item['Indicator'])
-                unique_iocs.append(item)
-
-        for item in unique_iocs:
-            pdf.set_font('Helvetica', 'B', 10)
-            safe_indicator = str(item['Indicator'])
-            if len(safe_indicator) > 45:
-                safe_indicator = safe_indicator[:42] + "..."
-                
-            pdf.cell(0, 6, f"Target: {safe_indicator} ({item['Type']})", ln=True)
-            pdf.set_font('Helvetica', '', 10)
-            
-            vt_hits = item.get('Malicious', 'N/A')
-            otx_count = item.get('OTX_Pulses', 0)
-            otx_camps = str(item.get('OTX_Campaigns', 'None'))
-            
-            # Replaced unsupported bullet points with standard hyphens
-            pdf.cell(0, 6, f"- VirusTotal Detections: {vt_hits} engine(s) flagged", ln=True)
-            pdf.cell(0, 6, f"- AlienVault OTX Pulses: {otx_count} associated campaign(s)", ln=True)
-            
-            if otx_count > 0 and otx_camps != "None":
-                safe_camps = otx_camps.replace("-", " ")
-                pdf.multi_cell(0, 6, f"- Top Threat Campaigns: {safe_camps}")
-            
-            pdf.set_text_color(100, 100, 100)
-            pdf.cell(0, 6, f"  Queried at: {item['Timestamp']}", ln=True)
-            pdf.set_text_color(0, 0, 0)
-            pdf.ln(3)
-    pdf.ln(2)
-
-    # 3. Bulk Indicator Assessment
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.cell(0, 8, '3. Bulk Indicator Assessment', ln=True)
-    pdf.set_font('Helvetica', '', 10)
-    if not report_data["bulk_summary"]:
-        pdf.cell(0, 6, "No bulk processing executed.", ln=True)
-    else:
-        b_data = report_data["bulk_summary"]
-        pdf.cell(0, 6, f"Total IOCs Evaluated: {b_data['total_scanned']}", ln=True)
-        pdf.cell(0, 6, f"Malicious Entities Flagged: {b_data['malicious_found']}", ln=True)
-    pdf.ln(4)
-
-    # 4. Endpoint Telemetry & MITRE ATT&CK Breakdown
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.cell(0, 8, '4. Endpoint Telemetry & MITRE ATT&CK Breakdown', ln=True)
-    pdf.set_font('Helvetica', '', 10)
-    if evtx_df is None:
-        pdf.cell(0, 6, "No EVTX files were parsed.", ln=True)
-    else:
-        pdf.cell(0, 6, f"Total Processed Records: {len(evtx_df)}", ln=True)
-        pdf.ln(2)
-        mitre_events = evtx_df[evtx_df["MITRE ATT&CK"] != "None"]
-        if mitre_events.empty:
-            pdf.cell(0, 6, "No specific ATT&CK tactics matched queried Event IDs.", ln=True)
-        else:
-            pdf.set_font('Helvetica', 'I', 10)
-            pdf.cell(0, 6, "Observed MITRE Tactics & Techniques:", ln=True)
-            pdf.set_font('Helvetica', '', 10)
-            mitre_summary = mitre_events["MITRE ATT&CK"].value_counts()
-            for tactic, count in mitre_summary.items():
-                pdf.multi_cell(0, 6, f"[*] {tactic} - {count} instance(s)")
-    pdf.ln(4)
-
-    # 5. Prescribed Incident Response Actions
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.cell(0, 8, '5. Prescribed Incident Response Actions', ln=True)
-    pdf.set_font('Helvetica', '', 10)
-    recs = (
-        "- Perimeter Containment: Block malicious IPs/Domains on perimeter firewalls and sinkhole at DNS resolvers.\n"
-        "- Host Isolation: Segregate endpoints exhibiting unapproved Process Execution (EID 4688) or Service Creation (EID 4697).\n"
-        "- Identity Remediation: Enforce credential rotation for identities associated with abnormal Explicit Logons (EID 4648).\n"
-        "- EDR Sweep: Hunt across all endpoints for hashes and artifacts discovered during this investigation."
-    )
-    pdf.multi_cell(0, 6, recs)
-    return pdf.output()  
 # ==============================================================================
 # 6. SESSION STATE INITIALIZATION
 # ==============================================================================
@@ -491,6 +380,8 @@ with tab1:
         else:
             t_type = identify_input(target)
             vt_data = None
+            ab_data, otx_data, network = {}, {}, {}
+            final_url = target
             
             if t_type == "ip":
                 st.subheader(f"Triaging IP: {target}")
@@ -502,6 +393,7 @@ with tab1:
                         st.markdown("### 🌐 DNS / Network Info")
                         try:
                             hostname, _, _ = socket.gethostbyaddr(target)
+                            network["ptr"] = hostname
                             st.write(f"**Reverse DNS (PTR):** `{hostname}`")
                         except Exception:
                             st.write("**Reverse DNS (PTR):** `No record found`")
@@ -513,7 +405,10 @@ with tab1:
                             ab_data = query_abuseipdb(target, abuse_key)
                             st.write(f"**ISP:** `{ab_data['ISP']}`")
                             # Add a visual progress bar for the confidence score
-                            st.progress(ab_data['Score'] / 100, text=f"Confidence Score: {ab_data['Score']}%")
+                            if isinstance(ab_data.get("Score"), int):
+                                st.progress(ab_data["Score"] / 100, text=f"Confidence Score: {ab_data['Score']}%")
+                            else:
+                                st.warning("AbuseIPDB score unavailable.")
                 
                 vt_data = query_virustotal(target, "ip", vt_key)
                 render_virustotal_results(vt_data)
@@ -563,38 +458,17 @@ with tab1:
             else:
                 st.error("Invalid indicator format.")
 
-            if vt_data:
-                st.session_state.report_data["single_iocs"].append({
-                    "Indicator": target,
-                    "Type": t_type.upper(),
-                    "Malicious": vt_data.get("Malicious", "N/A"),
-                    "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                })
-            # --- ALIENVAULT OTX INTEGRATION ---
             if otx_key and t_type != "unknown":
                 st.write("---")
-                # Use the unshortened URL if it's a URL, otherwise use the standard target
-                otx_target = final_url if (t_type == "url" and 'final_url' in locals()) else target 
                 with st.spinner("Retrieving AlienVault OTX Context..."):
-                    otx_data = query_alienvault_otx(otx_target, t_type, otx_key)
+                    otx_data = query_alienvault_otx(final_url, t_type, otx_key)
                     render_otx_results(otx_data)
-
-                    # --- 2. APPEND TO REPORT STATE ---
             if vt_data:
-                # Safely extract OTX data if the API returned results
-                otx_pulses = 0
-                otx_camps = []
-                if 'otx_data' in locals() and otx_data and not otx_data.get("error"):
-                    otx_pulses = otx_data.get("pulse_count", 0)
-                    otx_camps = [p["name"] for p in otx_data.get("pulses", [])[:3]] # Grab top 3 campaigns
-
+                network.update(vt_data.get("network", {}))
                 st.session_state.report_data["single_iocs"].append({
-                    "Indicator": target,
-                    "Type": t_type.upper(),
-                    "Malicious": vt_data.get("Malicious", "N/A"),
-                    "OTX_Pulses": otx_pulses,
-                    "OTX_Campaigns": ", ".join(otx_camps) if otx_camps else "None",
-                    "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    "Indicator": target, "Type": t_type.upper(),
+                    "Timestamp": now_pht(), "vt": vt_data,
+                    "abuse": ab_data, "otx": otx_data, "network": network,
                 })
 
 # --- TAB 2: EVTX FORENSICS ---
@@ -767,16 +641,19 @@ with tab4:
     st.subheader("Executive Incident Report Generation")
     st.write("Synthesize data from all investigation modules into a unified PDF brief.")
     
+    analyst = st.text_input("Analyst name", key="report_analyst")
+    case = st.text_input("Case / ticket reference", key="report_case")
+    context = st.text_area("Investigation context (optional)", key="report_context")
     if st.button("Generate Formal PDF Report"):
-        with st.spinner("Generating document..."):
-            try:
-                pdf_bytes = generate_pdf(st.session_state.report_data, st.session_state.evtx_df)
-                st.download_button(
-                    label="⬇️ Download Incident Report (.pdf)",
-                    data=bytes(pdf_bytes),
-                    file_name=f"Incident_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
-                    mime="application/pdf"
-                )
-                st.success("Report successfully generated.")
-            except Exception as e:
-                st.error(f"Failed to generate report: {e}")
+        try:
+            st.session_state["generated_pdf"] = generate_pdf(
+                st.session_state.report_data, st.session_state.evtx_df,
+                {"analyst": analyst, "case": case, "context": context})
+            st.success("Report generated. Review the findings before sharing.")
+        except Exception as e:
+            st.session_state.pop("generated_pdf", None)
+            st.error(f"Failed to generate report: {e}")
+    if st.session_state.get("generated_pdf"):
+        st.download_button("Download incident report (.pdf)",
+                           data=st.session_state["generated_pdf"],
+                           file_name="SOC_Investigation_Report.pdf", mime="application/pdf")
