@@ -1,5 +1,5 @@
-streamlit>=1.40,<2
-pandas>=2,<3
-requests>=2.32,<3
-evtx>=0.8,<1
-reportlab>=4,<5
+streamlit>=1.67.0,<2
+pandas>=3.1.1,<4
+requests>=2.34.2,<3
+evtx>=0.15.0,<1
+reportlab>=5.1.2,<6
