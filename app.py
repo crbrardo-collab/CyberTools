@@ -18,7 +18,6 @@ import pandas as pd
 import requests
 import streamlit as st
 from evtx import PyEvtxParser
-from fpdf import FPDF
 
 try:
     import pycountry
