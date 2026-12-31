@@ -320,79 +320,684 @@ try:
 except ImportError:
     pycountry = None
 
-# 2. CONSTANTS & ATT&CK MAPPINGS
-# ==============================================================================
+# 2. Investigation functions. No provider calls, shared caches or durable storage.
+from collections import defaultdict
+from io import StringIO
+from pathlib import PureWindowsPath
+from urllib.parse import urlsplit
+import csv
+
+SECURITY_EVENTS = {
+    "1102": "Audit log cleared",
+    "4624": "Successful logon",
+    "4625": "Failed logon",
+    "4634": "Logoff",
+    "4647": "User initiated logoff",
+    "4648": "Explicit credentials used",
+    "4672": "Special privileges assigned to logon",
+    "4688": "Process created",
+    "4689": "Process terminated",
+    "4697": "Service installed",
+    "4698": "Task created",
+    "4702": "Task updated",
+    "4720": "Account created",
+    "4722": "Account enabled",
+    "4725": "Account disabled",
+    "4726": "Account deleted",
+    "4728": "Global group member added",
+    "4732": "Local group member added",
+    "4740": "Account locked out",
+    "4756": "Universal group member added",
+    "4768": "Kerberos ticket requested",
+    "4769": "Service ticket requested",
+    "4771": "Kerberos pre-authentication failed",
+    "4776": "Credential validation",
+    "5140": "Network share accessed",
+    "5145": "Network share access check",
+    "5156": "Connection allowed",
+    "5157": "Connection blocked",
+}
+SYSMON_EVENTS = {
+    "1": "Process created",
+    "2": "File creation time changed",
+    "3": "Network connection",
+    "5": "Process terminated",
+    "7": "Image loaded",
+    "8": "Remote thread created",
+    "10": "Process access",
+    "11": "File created",
+    "12": "Registry object created or deleted",
+    "13": "Registry value set",
+    "14": "Registry object renamed",
+    "17": "Pipe created",
+    "18": "Pipe connected",
+    "22": "DNS query",
+    "23": "File deleted (archived)",
+    "25": "Process tampering",
+    "26": "File deleted",
+}
+PS_EVENTS = {"4103": "PowerShell module event", "4104": "PowerShell script block"}
+SCM_EVENTS = {"7045": "Service installed", "7036": "Service state changed"}
+PROVIDER_EVENTS = {
+    "Security": SECURITY_EVENTS,
+    "Sysmon": SYSMON_EVENTS,
+    "PowerShell": PS_EVENTS,
+    "Service Control Manager": SCM_EVENTS,
+    "Eventlog": {"1102": "Audit log cleared", "104": "Log cleared"},
+}
 COMMON_EVENT_DESCRIPTIONS = {
-    "1102": "Audit Log Was Cleared",
-    "4624": "Account Successfully Logged On",
-    "4625": "Account Failed to Log On",
-    "4634": "Account Logged Off",
-    "4648": "Logon Attempted Using Explicit Credentials",
-    "4672": "Special Privileges Assigned to New Logon (Admin)",
-    "4688": "New Process Created",
-    "4689": "Process Terminated",
-    "4697": "Service Was Installed on the System",
-    "4698": "Scheduled Task Was Created",
-    "4103": "Module Logging (PowerShell Pipeline Execution)",
-    "4104": "Script Block Logging (PowerShell Code Executed)",
-    "1": "Sysmon: Process Creation",
-    "3": "Sysmon: Network Connection",
-    "11": "Sysmon: FileCreate",
-    "22": "Sysmon: DNS Query"
+    **SECURITY_EVENTS,
+    **SYSMON_EVENTS,
+    **PS_EVENTS,
+    **SCM_EVENTS,
+    "104": "Log cleared",
 }
-
-MITRE_MAPPING = {
-    "1102": "Defense Evasion (T1070: Indicator Removal)",
-    "4624": "Initial Access / Persistence (T1078: Valid Accounts)",
-    "4688": "Execution (TA0002)",
-    "4697": "Privilege Escalation / Persistence (T1543.003: Windows Service)",
-    "4698": "Execution / Persistence (T1053: Scheduled Task)",
-    "4103": "Execution (T1059.001: PowerShell)",
-    "4104": "Execution (T1059.001: PowerShell)",
-    "1": "Execution (TA0002)",
-    "3": "Command and Control (TA0011)",
-    "22": "Command and Control (T1071.004: DNS)"
+LOGON_TYPES = {
+    "2": "Interactive",
+    "3": "Network",
+    "4": "Batch",
+    "5": "Service",
+    "7": "Unlock",
+    "8": "Network cleartext",
+    "9": "New credentials",
+    "10": "Remote interactive",
+    "11": "Cached interactive",
 }
+# Interpret IDs within the provider. The same ID can mean different things.
+PROVIDERS = {
+    "microsoft-windows-security-auditing": "Security",
+    "security": "Security",
+    "microsoft-windows-sysmon": "Sysmon",
+    "sysmon": "Sysmon",
+    "microsoft-windows-powershell": "PowerShell",
+    "powershellcore": "PowerShell",
+    "service control manager": "Service Control Manager",
+    "microsoft-windows-eventlog": "Eventlog",
+}
+MAX_EVENTS = 50_000
+MAX_INPUT = 96 * 1024 * 1024
+MAX_TEXT = 24 * 1024 * 1024
+MAX_DETAIL = 12000
+UTC = timezone.utc
 
-# ==============================================================================
-# 3. HELPER FUNCTIONS
-# ==============================================================================
-def convert_to_pht(utc_time_str):
-    if not utc_time_str or utc_time_str == "N/A":
-        return "N/A"
+
+def _atom(item):
+    if isinstance(item, dict):
+        item = item.get("#text", item.get("value", item.get("Value", "")))
+    if item is None:
+        return ""
+    return str(item).replace("\x00", "").strip()
+
+
+def _attr(node, field, name):
+    obj = node.get(field)
+    attrs = node.get(field + "_attributes") or {}
+    if isinstance(obj, dict):
+        attrs = obj.get("#attributes") or obj
+    if isinstance(attrs, dict):
+        return _atom(attrs.get(name) or attrs.get("@" + name))
+    return ""
+
+
+def _utc(value):
+    text = _atom(value).removesuffix(" UTC")
+    if not text:
+        return None
     try:
-        clean_str = str(utc_time_str).replace("Z", "").replace("T", " ")
-        if "." in clean_str:
-            main_part, frac = clean_str.split(".", 1)
-            clean_str = f"{main_part}.{frac[:6]}"
-            dt_obj = datetime.strptime(clean_str, "%Y-%m-%d %H:%M:%S.%f")
-        else:
-            dt_obj = datetime.strptime(clean_str, "%Y-%m-%d %H:%M:%S")
-        pht_obj = dt_obj + timedelta(hours=8)
-        return pht_obj.strftime("%Y-%m-%d %H:%M:%S PHT")
-    except (ValueError, OverflowError):
-        return f"{utc_time_str} (Raw)"
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        when = when.astimezone(UTC)
+        when.astimezone(PHT)  # Check both ends of the representable date range.
+        return when
+    except (ValueError, OverflowError, TypeError):
+        return None
 
-def extract_event_details(event_data):
-    if not event_data:
-        return "No additional details"
-    data_dict = {}
-    if isinstance(event_data, dict):
-        if "Data" in event_data:
-            data_items = event_data["Data"]
-            if isinstance(data_items, list):
-                for item in data_items:
-                    if isinstance(item, dict):
-                        key = item.get("@Name") or item.get("#attributes", {}).get("Name", "Data")
-                        data_dict[str(key)] = str(item.get("#text", ""))
-            elif isinstance(data_items, dict):
-                data_dict = data_items
-        else:
-            data_dict = event_data
 
-    extracted = [f"{k}: {str(v).replace(chr(10), ' ').replace(chr(13), '').strip()}"
-                 for k, v in data_dict.items() if v and str(v).strip() != "-"]
-    return " | ".join(extracted) if extracted else "No specific metadata extracted"
+def _display_time(when, zone):
+    if when is None:
+        return ""
+    local = when.astimezone(zone)
+    stamp = local.strftime("%Y-%m-%d %H:%M:%S")
+    return stamp + (f".{local.microsecond:06d}" if local.microsecond else "")
+
+
+def _fields(node):
+    """Read the named, list, #attributes and flattened JSON shapes used by EVTX readers."""
+    out = {}
+
+    def add(name, value):
+        value = _atom(value)
+        if value and value != "-":
+            name = str(name)[:120]
+            if name in out:
+                out[name] = (out[name] + " / " + value)[:MAX_DETAIL]
+            else:
+                out[name] = value[:MAX_DETAIL]
+
+    def walk(obj, name="Data", depth=0):
+        if depth > 10 or len(out) >= 512:
+            return
+        if isinstance(obj, list):
+            for value in obj:
+                walk(value, name, depth + 1)
+        elif isinstance(obj, dict):
+            attrs = obj.get("#attributes") or {}
+            key = obj.get("@Name") or (attrs.get("Name") if isinstance(attrs, dict) else None)
+            if "#text" in obj:
+                add(key or name, obj["#text"])
+            for subkey, value in obj.items():
+                if subkey not in ("#attributes", "@Name", "#text", "xmlns") and not subkey.endswith(
+                    "_attributes"
+                ):
+                    walk(value, subkey, depth + 1)
+        else:
+            add(name, obj)
+
+    walk(node)
+    return out
+
+
+def _normal_id(value):
+    val = value.strip().casefold()
+    if not val or val in {"-", "n/a", "none", "null", "unknown"}:
+        return ""
+    if re.fullmatch(r"(?:0x[0-9a-f]{1,16}|[0-9]{1,20})", val):
+        number = int(val, 16 if val.startswith("0x") else 10)
+        return str(number) if number else ""
+    return ""
+
+
+def _guid(value):
+    s = value.strip("{} ").lower()
+    if re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", s) and s.replace("-", "").strip("0"):
+        return s
+    return ""
+
+
+def _ip(value):
+    try:
+        addr = ipaddress.ip_address(value.strip().strip("[]"))
+        return str(getattr(addr, "ipv4_mapped", None) or addr)
+    except ValueError:
+        return ""
+
+
+def _process_name(value):
+    return PureWindowsPath(value.strip('" ')).name.casefold()
+
+
+def _reason(family, eid, image, parent, command, logon_type):
+    """Textual review cues. Intentionally no verdicts for simple logons, DNS or process events."""
+    reasons = []
+    if (family == "Eventlog" and eid in ("104", "1102")) or (family == "Security" and eid == "1102"):
+        reasons.append(("Log cleared", "T1685.005"))
+    elif (family, eid) in (("Security", "4697"), ("Service Control Manager", "7045")):
+        reasons.append(("Service installed", "T1543.003"))
+    elif family == "Security":
+        if eid in ("4698", "4702"):
+            reasons.append(("Scheduled task change", "T1053.005"))
+        elif eid == "4720":
+            reasons.append(("Account created", "T1136"))
+        elif eid in ("4728", "4732", "4756"):
+            reasons.append(("Group member added", "T1098.007"))
+        elif eid == "4624" and logon_type == "10":
+            reasons.append(("Remote interactive logon", "T1021.001"))
+    if (family, eid) in (("Sysmon", "1"), ("Security", "4688")):
+        proc, creator = _process_name(image), _process_name(parent)
+        if creator in {"w3wp.exe", "httpd.exe", "nginx.exe", "tomcat.exe", "tomcat6.exe"} and proc in {
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "cscript.exe",
+            "wscript.exe",
+        }:
+            reasons.append(("Web process started an interpreter", "T1059"))
+        if proc in {"powershell.exe", "pwsh.exe"} and re.search(
+            r"(?i)(?:^|\s)[-/](?:e|ec|enc|encodedcommand)(?:\s|:)", command
+        ):
+            reasons.append(("PowerShell encoding flag", "T1059.001"))
+    return reasons
+
+
+def event_row(doc, source, seq, fallback_time="", fallback_record=""):
+    if not isinstance(doc, dict):
+        raise ValueError("Expected an event object")
+    event = doc.get("Event", doc)
+    if not isinstance(event, dict) or not isinstance(event.get("System"), dict):
+        raise ValueError("Missing System section")
+    system = event["System"]
+    eid = _atom(system.get("EventID"))
+    if not re.fullmatch(r"[0-9]{1,8}", eid):
+        raise ValueError("Invalid event ID")
+    provider = (_attr(system, "Provider", "Name") or _atom(system.get("Provider")))[:160]
+    channel = _atom(system.get("Channel"))[:160]
+    family = PROVIDERS.get(provider.casefold(), "")
+    if not provider:
+        family = {
+            "security": "Security",
+            "microsoft-windows-sysmon/operational": "Sysmon",
+            "microsoft-windows-powershell/operational": "PowerShell",
+        }.get(channel.casefold(), "")
+    fields = _fields(event.get("EventData") or event.get("UserData") or {})
+    lookup = {k.casefold(): v for k, v in fields.items()}
+
+    def get(*keys):
+        return next((lookup[k.casefold()] for k in keys if lookup.get(k.casefold())), "")
+
+    when = _utc(_attr(system, "TimeCreated", "SystemTime") or _atom(system.get("TimeCreated")))
+    when = when or _utc(fallback_time) or _utc(get("UtcTime"))
+    host = _atom(system.get("Computer"))[:255]
+    account = get("User", "UserName", "AccountName")
+    subject = get("SubjectUserName")
+    target = get("TargetUserName")
+
+    def full(name, domain):
+        return domain + "\\" + name if name and domain and "\\" not in name and "@" not in name else name
+
+    if family == "Security" and eid in {"4624", "4625", "4634", "4740", "4768", "4769", "4771", "4776"}:
+        account = full(target, get("TargetDomainName")) or account
+    else:
+        account = account or full(subject, get("SubjectDomainName")) or full(target, get("TargetDomainName"))
+    account = account or _attr(system, "Security", "UserID")
+    logon = get("LogonId")
+    if family == "Security" or family == "Eventlog":
+        if eid in ("4624", "4634"):
+            logon = get("TargetLogonId")
+        elif eid != "4625":
+            logon = get("SubjectLogonId") or logon
+    src = get("IpAddress", "SourceIp", "SourceAddress", "ClientAddress", "SourceNetworkAddress")
+    dst = get("DestinationIp", "DestAddress", "DestinationAddress")
+    image = get("NewProcessName", "Image", "ProcessName", "SourceImage", "Application")
+    parent = get("ParentImage", "ParentProcessName", "CreatorProcessName")
+    pid = get("NewProcessId") if family == "Security" and eid == "4688" else get("ProcessId")
+    ppid = get("ProcessId") if family == "Security" and eid == "4688" else get("ParentProcessId")
+    command = get(
+        "CommandLine", "ProcessCommandLine", "ScriptBlockText", "Payload", "ServiceFileName", "ImagePath"
+    )
+    logtype = get("LogonType")[:12]
+    cues = _reason(family, eid, image, parent, command, logtype)
+    details = " | ".join(f"{k}: {v}" for k, v in fields.items())
+    if not details and isinstance(event.get("RenderingInfo"), dict):
+        details = _atom(event["RenderingInfo"].get("Message"))
+    if len(details) > MAX_DETAIL:
+        details = details[:MAX_DETAIL] + " [display truncated]"
+    return {
+        "Ref": seq,
+        "Timestamp (PHT)": _display_time(when, PHT),
+        "Timestamp (UTC)": _display_time(when, UTC),
+        "Host": host,
+        "Event ID": eid,
+        "Description": PROVIDER_EVENTS.get(family, {}).get(eid, "Other event"),
+        "Account": account[:255],
+        "Source IP": (_ip(src) or src)[:128],
+        "Destination IP": (_ip(dst) or dst)[:128],
+        "Source port": get("SourcePort", "IpPort")[:12],
+        "Destination port": get("DestinationPort", "DestPort")[:12],
+        "Process": image[:512],
+        "Parent": parent[:512],
+        "PID": _normal_id(pid),
+        "Parent PID": _normal_id(ppid),
+        "Logon ID": logon[:70],
+        "Logon type": (logtype + " " + LOGON_TYPES.get(logtype, "")).strip(),
+        "Process GUID": _guid(get("ProcessGuid")),
+        "Parent GUID": _guid(get("ParentProcessGuid")),
+        "DNS name": get("QueryName", "DestinationHostname")[:255],
+        "File": get("TargetFilename", "ObjectName", "RelativeTargetName", "Path")[:512],
+        "Review reason": " · ".join(r[0] for r in cues),
+        "MITRE ATT&CK": ", ".join(r[1] for r in cues),
+        "Command / script": command[:4000],
+        "Provider": provider,
+        "Channel": channel,
+        "Source": source,
+        "Record": (_atom(system.get("EventRecordID")) or _atom(fallback_record))[:60],
+        "Forensic Details": details,
+        "_family": family,
+    }
+
+
+# Extract candidates without resolving hostnames or using provider credentials.
+_IPV4 = re.compile(r"(?<![\w.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w.])")
+_IPV6 = re.compile(r"(?<![a-z0-9:])(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}(?![a-z0-9:])", re.I)
+_FILE_HASH = re.compile(r"(?<![0-9a-z])(?:[a-f0-9]{64}|[a-f0-9]{40}|[a-f0-9]{32})(?![a-z0-9])", re.I)
+_DOMAIN = re.compile(
+    r"(?<![\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,20}[a-z]{2,24}(?![\w.-])", re.I
+)
+_EXTENSIONS = set(
+    "exe comfile dll evtx log msc json bin csv conf config dat sys xml ps1 psm bat cmd png vbs css htm html aspx doc docx zip txt js msi pdf jar php py jpeg jpg ini lnk tmp sql sh java zip gz rar xlsx".split()
+)
+_QUERY = re.compile(r"""(?i)\b(?:https?|hxxps?)://[^\s<>'"]+""")
+
+
+def _refang(s):
+    return s.replace("[.]", ".").replace("(.)", ".").replace("[:]", ":")
+
+
+def _url_host(m):
+    try:
+        return " " + (urlsplit(m.group(0)).hostname or "") + " "
+    except (ValueError, UnicodeError):
+        return " "
+
+
+def candidates(text):
+    # A hostname can be useful even when the rest of a URL contains private data.
+    text = _QUERY.sub(_url_host, _refang(text))
+    for pattern in (_IPV4, _IPV6):
+        for match in pattern.finditer(text):
+            addr = _ip(match.group(0))
+            if addr:
+                yield addr
+    for match in _FILE_HASH.finditer(text):
+        yield match.group(0).lower()
+    for match in _DOMAIN.finditer(text):
+        domain = match.group(0).lower()
+        if len(domain) < 254 and domain.rsplit(".", 1)[-1] not in _EXTENSIONS:
+            yield domain
+
+
+def candidate_kind(value):
+    if _FILE_HASH.fullmatch(value):
+        return {32: "MD5", 40: "SHA-1", 64: "SHA-256"}[len(value)]
+    if _ip(value):
+        addr = ipaddress.ip_address(value)
+        return f"IPv{addr.version} · " + ("Public" if is_public_ip(addr) else "Non-public")
+    return "Domain"
+
+
+def _ioc_key(value):
+    s = _refang(str(value)).strip().casefold().rstrip(".")
+    if "://" in s:
+        try:
+            s = (urlsplit(s).hostname or "").rstrip(".")
+        except ValueError:
+            return ""
+    return _ip(s) or s
+
+
+def session_observables(state):
+    lookups = {}
+
+    def track(value, data):
+        key = _ioc_key(value)
+        if not key:
+            return
+        if "://" in str(value):
+            lookups.setdefault(key, "Host of a submitted URL")
+            return
+        mal = data.get("Malicious")
+        sus = data.get("Suspicious")
+        lookups[key] = (
+            "Counts unavailable"
+            if pd.isna(mal) or pd.isna(sus)
+            else f"{int(mal)} malicious, {int(sus)} suspicious"
+        )
+
+    bulk = state.get("bulk_results")
+    if bulk is not None:
+        for _, row in bulk.iterrows():
+            track(row.get("Indicator", ""), row)
+    for item in state.get("report_data", {}).get("single_iocs", []):
+        track(item.get("Indicator", ""), item.get("vt") or {})
+    return lookups
+
+
+def _event_observables(row):
+    found = set()
+    for field in ("Source IP", "Destination IP"):
+        normalized = _ip(row[field])
+        if normalized:
+            found.add(normalized)
+    dns = row["DNS name"].casefold().rstrip(".")
+    if len(dns) <= 253 and _DOMAIN.fullmatch(dns):
+        found.add(dns)
+    found.update(candidates(row["Forensic Details"]))
+    return found
+
+
+def _event_key(row):
+    # Duplicate exports must not manufacture a burst of logon failures.
+    return (
+        row["Timestamp (UTC)"],
+        row["Record"],
+        row["Channel"],
+        row["Forensic Details"] if not row["Record"] else "",
+    )
+
+
+def prepare_timeline(rows):
+    rows.sort(key=lambda r: (r["Timestamp (UTC)"] or "99999", r["Ref"]))
+    failures = defaultdict(deque)
+    for number, row in enumerate(rows, 1):
+        row["Ref"] = number
+        row["_burst"] = ()
+        if row["_family"] != "Security" or row["Event ID"] not in ("4624", "4625"):
+            continue
+        when = _utc(row["Timestamp (UTC)"])
+        key = (row["Host"].casefold(), row["Account"].casefold(), _ip(row["Source IP"]), row["Logon type"])
+        if (
+            not when
+            or not all(key)
+            or key[2] in ("0.0.0.0", "::")
+            or key[0] in {"-", "n/a", "unknown"}
+            or key[1] in {"-", "n/a", "unknown"}
+        ):
+            continue
+        bucket = failures[key]
+        while bucket and (when - bucket[0][0]).total_seconds() > 600:
+            bucket.popleft()
+        if row["Event ID"] == "4625":
+            bucket.append((when, _event_key(row), number))
+        else:
+            distinct = {record: n for ts, record, n in bucket if ts < when}
+            if len(distinct) >= 5:
+                reason = f"{len(distinct)} failures then success within 10 min"
+                row["_burst"] = tuple(distinct.values())
+                row["Review reason"] = " · ".join(filter(None, (row["Review reason"], reason)))
+                row["MITRE ATT&CK"] = ", ".join(filter(None, (row["MITRE ATT&CK"], "T1110")))
+            bucket.clear()
+    index = defaultdict(list)
+    partial = False
+    hits = 0
+    for row in rows:
+        for value in sorted(_event_observables(row)):
+            if hits >= 150_000:
+                partial = True
+                break
+            index[value].append(row["Ref"])
+            hits += 1
+        if partial:
+            break
+    return pd.DataFrame(rows), dict(index), partial
+
+
+def event_context(frame, selected, minutes):
+    """Use the whole parsed set so that a UI filter cannot hide related source events."""
+    host = selected["Host"].strip().casefold()
+    if not host or host in ("unknown", "n/a", "-"):
+        return pd.DataFrame()
+    when = _utc(selected["Timestamp (UTC)"])
+    guid, parent = selected["Process GUID"], selected["Parent GUID"]
+    logon = _normal_id(selected["Logon ID"])
+    if logon in {"996", "997", "999"}:  # Common long-lived service sessions.
+        logon = ""
+    burst = set(selected["_burst"])
+    related = []
+    addr = _ip(selected["Source IP"])
+    same_host = frame.loc[frame["Host"].str.casefold().eq(host)]
+    # Filter first so a small window on a large host does not duplicate the whole log.
+    if when:
+        delta = timedelta(minutes=minutes)
+        lo = _display_time(max(when, datetime.min.replace(tzinfo=UTC) + delta) - delta, UTC)
+        hi = _display_time(min(when, datetime.max.replace(tzinfo=UTC) - delta) + delta, UTC)
+        times = same_host["Timestamp (UTC)"]
+        same_host = same_host[times.eq("") | times.between(lo, hi)]
+    elif not (parent or guid):
+        return pd.DataFrame()
+    if not addr or addr in ("0.0.0.0", "::"):
+        addr = ""
+    for row in same_host.to_dict("records"):
+        if row["Ref"] == selected["Ref"]:
+            continue
+        other_time = _utc(row["Timestamp (UTC)"])
+        delta = abs((when - other_time).total_seconds()) if when and other_time else None
+        if delta is not None and delta > minutes * 60:
+            continue
+        reason = []
+        if row["Ref"] in burst:
+            reason.append("Preceding failure")
+        if guid and row["Process GUID"] == guid:
+            reason.append("Same process GUID")
+        if guid and row["Parent GUID"] == guid:
+            reason.append("Child process")
+        if parent and row["Process GUID"] == parent:
+            reason.append("Parent process")
+        if delta is not None:
+            if logon and logon == _normal_id(row["Logon ID"]):
+                reason.append("Logon ID")
+            if selected["Account"] and selected["Account"].casefold() == row["Account"].casefold():
+                reason.append("Account")
+            if addr and addr == row["Source IP"]:
+                reason.append("Source IP")
+        if reason:
+            related.append({"Linked by": ", ".join(reason), **row})
+    return pd.DataFrame(related)
+
+
+def _read_events(files, wanted):
+    """Stage a replacement. Do not invalidate an existing investigation on a failed parse."""
+    if not files or len(files) > 12 or sum(f.size for f in files) > MAX_INPUT:
+        raise ValueError("Choose 1–12 EVTX files totalling at most 96 MiB.")
+    rows, notices, sources = [], [], []
+    seen, text_size, skipped = set(), 0, 0
+    for source_id, upload in enumerate(files, 1):
+        fingerprint = hashlib.sha256(upload.getbuffer()).hexdigest()
+        if fingerprint in seen:
+            notices.append(f"File {source_id} was identical to an earlier upload and was skipped.")
+            continue
+        seen.add(fingerprint)
+        label = f"{source_id} · {PureWindowsPath(upload.name).name[:180]}"
+        first = len(rows)
+        # The temporary file is private and removed even if the native parser fails.
+        with tempfile.TemporaryDirectory(prefix="soc-events-") as folder:
+            path = os.path.join(folder, "evidence.evtx")
+            with open(path, "wb") as stream:
+                stream.write(upload.getbuffer())
+            parser = PyEvtxParser(path)
+            try:
+                for record in parser.records_json():
+                    try:
+                        doc = json.loads(record["data"])
+                        if wanted:
+                            eid = _atom(doc["Event"]["System"].get("EventID"))
+                            if eid not in wanted:
+                                continue
+                        row = event_row(
+                            doc,
+                            label,
+                            len(rows) + 1,
+                            record.get("timestamp", ""),
+                            record.get("event_record_id", ""),
+                        )
+                    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                        skipped += 1
+                        continue
+                    text_size += len(row["Forensic Details"].encode("utf-8"))
+                    if len(rows) >= MAX_EVENTS or text_size > MAX_TEXT:
+                        raise ValueError(
+                            "Selection exceeds 50,000 events or 24 MiB of rendered details. "
+                            "Choose event IDs or a smaller export and parse again."
+                        )
+                    rows.append(row)
+            finally:
+                del parser
+        sources.append({"File": label, "Events": len(rows) - first, "SHA-256": fingerprint})
+    if skipped:
+        notices.append(f"{skipped:,} malformed records were skipped.")
+    if not rows:
+        raise ValueError("No readable events matched. Check the files and event ID selection.")
+    return rows, sources, notices
+
+
+def _csv_bytes(frame):
+    """Quote and neutralize spreadsheet expressions in untrusted text cells."""
+    buf = StringIO(newline="")
+    writer = csv.writer(buf, quoting=csv.QUOTE_ALL)
+    writer.writerow(frame.columns)
+    for values in frame.itertuples(index=False, name=None):
+        writer.writerow(
+            [
+                (
+                    "'" + cell
+                    if isinstance(cell, str)
+                    and cell.lstrip(" \n\r\t\v\f\ufeff").startswith(
+                        ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+                    )
+                    else cell
+                )
+                for cell in values
+            ]
+        )
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def sample_events():
+    rows = []
+
+    def emit(second, provider, eid, fields):
+        stamp = datetime(2026, 1, 15, 1, 0, tzinfo=UTC) + timedelta(seconds=second)
+        n = len(rows) + 1
+        system = {
+            "Computer": "LAB-WEB01",
+            "EventID": eid,
+            "EventRecordID": 1000 + n,
+            "Provider": {"#attributes": {"Name": provider}},
+            "TimeCreated": {"#attributes": {"SystemTime": stamp.isoformat()}},
+        }
+        rows.append(event_row({"Event": {"System": system, "EventData": fields}}, "Training example", n))
+
+    sec = "Microsoft-Windows-Security-Auditing"
+    sysmon = "Microsoft-Windows-Sysmon"
+    account = {
+        "TargetUserName": "analyst",
+        "TargetDomainName": "LAB",
+        "LogonType": "10",
+        "IpAddress": "192.0.2.15",
+    }
+    for i in range(5):
+        emit(i * 12, sec, 4625, {**account, "Status": "0xC000006D"})
+    emit(70, sec, 4624, {**account, "TargetLogonId": "0x5201"})
+    emit(
+        80, sec, 4672, {"SubjectUserName": "analyst", "SubjectDomainName": "LAB", "SubjectLogonId": "0x5201"}
+    )
+    proc = {
+        "User": r"LAB\analyst",
+        "LogonId": "0x5201",
+        "Image": r"C:\Windows\System32\cmd.exe",
+        "ProcessId": "2180",
+        "ProcessGuid": "{11111111-1111-4111-8111-111111111111}",
+    }
+    emit(
+        90,
+        sysmon,
+        1,
+        {
+            **proc,
+            "ParentImage": r"C:\Windows\System32\inetsrv\w3wp.exe",
+            "CommandLine": "cmd.exe /c echo training",
+        },
+    )
+    emit(92, sysmon, 22, {**proc, "QueryName": "test.example.org"})
+    emit(
+        93,
+        sysmon,
+        3,
+        {**proc, "SourceIp": "192.0.2.24", "DestinationIp": "198.51.100.9", "DestinationPort": "443"},
+    )
+    emit(102, sysmon, 11, {**proc, "TargetFilename": r"C:\Lab\training.txt"})
+    emit(180, sec, 4634, {**account, "TargetLogonId": "0x5201"})
+    return rows
+
 
 def identify_input(user_input):
     cleaned = user_input.strip()
@@ -895,7 +1500,7 @@ def _vt_pause_or_finish(iocs, cache, stop_reason, resumed):
                               "reason": str(stop_reason), "limited": limited}
     else:
         state.pop("_vt_batch", None)
-    if stop_reason or resumed:
+    if stop_reason or resumed or st.session_state.evtx_df is not None or st.session_state.get("_log_observables"):
         st.rerun()
 
 
@@ -1068,96 +1673,554 @@ with tab1:
                 })
 
 # --- TAB 2: EVTX FORENSICS ---
-with tab2:
-    col1, col2 = st.columns([1, 2])
-    with col1:
-        uploaded_file = st.file_uploader("Upload Windows Event Log (.evtx)", type=["evtx"])
-    with col2:
-        selected_eids = st.multiselect(
-            "Filter by Event IDs (Leave blank to process all)",
-            options=list(COMMON_EVENT_DESCRIPTIONS.keys()),
-            format_func=lambda x: f"{x} - {COMMON_EVENT_DESCRIPTIONS[x]}"
+# Widget data never becomes an account setting. All state below is per signed-in session.
+def _invalidate_pdf():
+    st.session_state.pop("generated_pdf", None)
+
+
+def _reset_filters():
+    state = st.session_state
+    for name in list(state):
+        if name.startswith(("_ev_filter_", "_ev_table_", "_ev_page_")):
+            state.pop(name, None)
+
+
+def _reset_timeline():
+    state = st.session_state
+    _invalidate_pdf()
+    for name in list(state):
+        if name.startswith("_ev_") and name != "_ev_generation":
+            state.pop(name, None)
+    state["evtx_df"] = None
+    state["_ev_generation"] = state.get("_ev_generation", 0) + 1
+
+
+def _set_timeline(rows, sources, notices, demo=False):
+    frame, index, partial = prepare_timeline(rows)
+    if partial:
+        notices.append("Only the first 150,000 indicator-to-event matches were indexed.")
+    count = int(frame["Timestamp (UTC)"].eq("").sum())
+    if count:
+        notices.append(
+            f"{count:,} events have no usable time. They appear last and are omitted from time filters."
         )
+    _reset_filters()
+    state = st.session_state
+    state.update(evtx_df=frame, _ev_index=index, _ev_sources=sources, _ev_notices=notices, _ev_sample=demo)
+    _invalidate_pdf()
 
-    if uploaded_file is not None and st.button("Parse EVTX"):
-        activity("EVTX parsing requested")
-        st.session_state.pop("generated_pdf", None)
-        with st.spinner("Parsing binary event records..."):
-            tmp_file_path = None
-            st.session_state.evtx_df = None
-            try:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".evtx") as tmp_file:
-                    tmp_file_path = tmp_file.name
-                    tmp_file.write(uploaded_file.getbuffer())
 
-                parser = PyEvtxParser(tmp_file_path)
-                events = []
-                for record in parser.records_json():
-                    data = json.loads(record['data'])
-                    sys_data = data.get('Event', {}).get('System', {})
-                    ev_id = sys_data.get('EventID', 'N/A')
-                    if isinstance(ev_id, dict):
-                        ev_id = ev_id.get('#text', ev_id)
-                    ev_id_str = str(ev_id).strip()
+def _text_observables():
+    state = st.session_state
+    data = state.get("_log_excerpt", "")
+    counts = defaultdict(int)
+    for item in candidates(data):
+        counts[item] += 1
+    state["_log_observables"] = dict(counts)
+    # The excerpt is transient. Only candidate values and counts are needed.
+    state.pop("_log_excerpt", None)
 
-                    if selected_eids and ev_id_str not in selected_eids:
-                        continue
 
-                    raw_ts = sys_data.get('TimeCreated', {})
-                    raw_ts = raw_ts.get('#attributes', {}).get('SystemTime', 'N/A') if isinstance(raw_ts, dict) else "N/A"
-                    prov_data = sys_data.get('Provider', {})
-                    provider = prov_data.get('#attributes', {}).get('Name', 'N/A') if isinstance(prov_data, dict) else "N/A"
+def _ioc_panel(index, lookups, has_frame):
+    with st.expander("Indicators from events or pasted logs", expanded=not has_frame):
+        st.caption(
+            "Extract IPs, domain names and hashes. URLs contribute only their host. "
+            "Remove credentials and tokens before pasting. Verify candidates against the original evidence."
+        )
+        with st.form("_log_extract", clear_on_submit=True):
+            st.text_area(
+                "Paste an approved log excerpt or an indicator list",
+                key="_log_excerpt",
+                height=95,
+                max_chars=100000,
+                placeholder="Example: src=192.0.2.15 dst=198.51.100.9 query=test[.]example[.]org",
+            )
+            st.form_submit_button("Extract indicators", on_click=_text_observables)
+        state = st.session_state
+        pasted = state.get("_log_observables", {})
+        if "_log_observables" in state:
+            if pasted:
+                st.caption(
+                    f"{len(pasted):,} distinct candidates from pasted text. Only the current list is kept."
+                )
+            else:
+                st.info("No candidates found in the excerpt.")
+            st.button("Clear extracted list", on_click=state.pop, args=("_log_observables", None))
+        if not (index or pasted):
+            return
+        names = set(index) | set(pasted)
+        ordered = sorted(names, key=lambda x: (x not in pasted, x not in lookups, -len(index.get(x, ())), x))
+        table = pd.DataFrame(
+            [
+                {
+                    "Indicator": v,
+                    "Type": candidate_kind(v),
+                    "Events": len(index.get(v, ())),
+                    "In pasted text": pasted.get(v, 0),
+                    "This session": lookups.get(v, ""),
+                    "First references": ", ".join(str(x) for x in index.get(v, ())[:6]),
+                }
+                for v in ordered[:10000]
+            ]
+        )
+        st.caption(
+            "Exact normalized values only. A URL host match does not establish the reputation of a domain. "
+            "Vendor counts come from Single IOC Intel or Bulk IOC Analysis in this session."
+        )
+        if len(names) > 10000:
+            st.warning(
+                "The indicator table and export show 10,000 candidates. The timeline still searches the full index."
+            )
+        st.dataframe(table.head(500), hide_index=True, width="stretch", height="auto")
+        if len(table) > 500:
+            st.caption("Showing the first 500 rows. Use the CSV for all listed candidates.")
+        st.download_button(
+            "Download indicators (.csv)",
+            data=_csv_bytes(table),
+            file_name="investigation_indicators.csv",
+            mime="text/csv",
+        )
+        if has_frame and index:
+            st.caption(
+                "Choose IOC matches below to show all matches to pasted or previously checked indicators. "
+                "Use the exact indicator filter for one value."
+            )
 
-                    events.append({
-                        "Timestamp (PHT)": convert_to_pht(raw_ts),
-                        "Event ID": ev_id_str,
-                        "Provider": str(provider),
-                        "Description": COMMON_EVENT_DESCRIPTIONS.get(ev_id_str, "Standard System/Application Event"),
-                        "MITRE ATT&CK": MITRE_MAPPING.get(ev_id_str, "None"),
-                        "Forensic Details": extract_event_details(data.get('Event', {}).get('EventData', {}))
-                    })
 
-                events.sort(key=lambda x: x['Timestamp (PHT)'])
-                st.session_state.evtx_df = pd.DataFrame(events, columns=[
-                    "Timestamp (PHT)", "Event ID", "Provider", "Description",
-                    "MITRE ATT&CK", "Forensic Details",
-                ])
-                st.success(f"Parsed {len(st.session_state.evtx_df)} records.")
-            except Exception:  # The external parser can raise extension-specific errors.
-                st.error("Could not parse this EVTX file. Check the file and filters.")
-            finally:
-                if tmp_file_path:
-                    try:
-                        os.remove(tmp_file_path)
-                    except OSError:
-                        st.warning("The temporary EVTX file could not be removed.")
+def _bounds(start, end, zone):
+    bounds = []
+    for s in (start.strip(), end.strip()):
+        if not s:
+            bounds.append(None)
+            continue
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?", s):
+            raise ValueError("Use YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS in the displayed time zone.")
+        point = datetime.fromisoformat(s).replace(tzinfo=zone)
+        if len(bounds) == 1:
+            if len(s) == 16:
+                point = point.replace(second=59, microsecond=999999)
+            elif len(s) == 19:
+                point = point.replace(microsecond=999999)
+        bounds.append(_display_time(point, zone))
+    if all(bounds) and bounds[0] > bounds[1]:
+        raise ValueError("The end time must be at or after the start time.")
+    return bounds
 
-    if st.session_state.evtx_df is not None:
-        search_kw = st.text_input("🔍 Keyword Search (Process name, user, IP, PID...)")
-        display_df = st.session_state.evtx_df
 
-        if search_kw and not display_df.empty:
-            mask = display_df.astype(str).apply(
-                lambda col: col.str.contains(search_kw, case=False, regex=False, na=False)
-            ).any(axis=1)
-            display_df = display_df.loc[mask]
+def _filter_frame(frame, mode, refs, query, ids, hosts, users, timecol, bounds, exact, index):
+    df = frame
+    if mode == "Review flags":
+        df = df[df["Review reason"].ne("")]
+    elif mode == "Logons":
+        df = df[
+            df["_family"].eq("Security")
+            & df["Event ID"].isin(
+                ["4624", "4625", "4634", "4647", "4648", "4672", "4740", "4768", "4769", "4771", "4776"]
+            )
+        ]
+    elif mode == "Processes":
+        df = df[
+            (df["_family"].eq("Sysmon") & df["Event ID"].isin(["1", "5", "8", "10", "25"]))
+            | (df["_family"].eq("Security") & df["Event ID"].isin(["4688", "4689"]))
+            | df["_family"].eq("PowerShell")
+        ]
+    elif mode == "Network & DNS":
+        df = df[
+            (df["_family"].eq("Sysmon") & df["Event ID"].isin(["3", "22"]))
+            | (df["_family"].eq("Security") & df["Event ID"].isin(["5156", "5157"]))
+        ]
+    elif mode == "IOC matches":
+        df = df[df["Ref"].isin(refs)]
+    for field, chosen in [("Event ID", ids), ("Host", hosts), ("Account", users)]:
+        if chosen:
+            df = df[df[field].isin(chosen)]
+    if exact.strip():
+        df = df[df["Ref"].isin(index.get(_ioc_key(exact), ()))]
+    start, end = bounds
+    if start:
+        df = df[df[timecol] >= start]
+    if end:
+        df = df[df[timecol].ne("") & (df[timecol] <= end)]
+    if query.strip() and not df.empty:
+        mask = pd.Series(False, index=df.index)
+        for field in (
+            "Host",
+            "Provider",
+            "Account",
+            "Process",
+            "Parent",
+            "Forensic Details",
+            "Source IP",
+            "PID",
+            "Destination IP",
+            "Review reason",
+            "Description",
+            "Source",
+            "Record",
+            "MITRE ATT&CK",
+            "Channel",
+        ):
+            mask |= df[field].str.contains(query.strip(), case=False, regex=False, na=False)
+        df = df.loc[mask]
+    return df
 
-        st.dataframe(
-            display_df,
+
+def _select_event(scope, timecol):
+    """Select by position in the displayed slice and invalidate selections on scope changes."""
+    scope_hash = hashlib.sha256(scope["Ref"].to_numpy().tobytes()).hexdigest()[:12]
+    page = 1
+    if len(scope) > 250:
+        pages = (len(scope) + 249) // 250
+        page = st.number_input(
+            f"Page of {pages:,}", min_value=1, max_value=pages, step=1, key="_ev_page_" + scope_hash
+        )
+    start = (page - 1) * 250
+    shown = scope.iloc[start : start + 250]
+    st.caption(
+        f"Showing {start + 1:,}–{start + len(shown):,} of {len(scope):,}. "
+        "Select a row to inspect it. The first row is shown by default."
+    )
+    cols = [
+        "Ref",
+        timecol,
+        "Event ID",
+        "Host",
+        "Account",
+        "Description",
+        "Review reason",
+        "Source IP",
+        "Destination IP",
+        "Process",
+        "Provider",
+    ]
+    clicked = st.dataframe(
+        shown[cols],
+        hide_index=True,
+        width="stretch",
+        height=min(405, 38 + 35 * len(shown)),
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"_ev_table_{scope_hash}_{page}_{timecol}",
+        column_config={
+            timecol: st.column_config.TextColumn(width="medium"),
+            "Review reason": st.column_config.TextColumn(width="medium"),
+        },
+    )
+    chosen = clicked["selection"]["rows"]
+    pos = chosen[0] if chosen and isinstance(chosen[0], int) and 0 <= chosen[0] < len(shown) else 0
+    return shown.iloc[pos]
+
+
+# Only these explicitly selected summaries and notes are portable. Never serialize session_state.
+SUMMARY_FIELDS = {
+    "Ref": 10,
+    "Timestamp (UTC)": 36,
+    "Host": 255,
+    "Event ID": 10,
+    "Record": 60,
+    "Account": 255,
+    "Description": 96,
+    "Review reason": 260,
+    "Source": 190,
+    "Source SHA-256": 64,
+    "Source IP": 64,
+    "Destination IP": 64,
+    "Process": 128,
+    "Parent": 128,
+    "DNS name": 253,
+}
+MAX_FINDINGS = 20
+
+
+def _summary(row):
+    entry = {field: str(row.get(field, ""))[:limit] for field, limit in SUMMARY_FIELDS.items()}
+    for key in ("Source IP", "Destination IP"):
+        entry[key] = _ip(entry[key])
+    for key in ("Process", "Parent"):
+        filename = PureWindowsPath(row.get(key, "")).name
+        entry[key] = (
+            filename
+            if re.fullmatch(r"[\w.() -]{1,120}\.(?:exe|com|bat|cmd|ps1|vbs|js|scr|dll)", filename, re.I)
+            else ""
+        )
+    if not _DOMAIN.fullmatch(entry["DNS name"]):
+        entry["DNS name"] = ""
+    for key in entry:
+        entry[key] = re.sub(r"[\x00-\x1f\x7f\ud800-\udfff]", " ", entry[key])
+    entry["Source SHA-256"] = next(
+        (s["SHA-256"] for s in st.session_state.get("_ev_sources", []) if s["File"] == row["Source"]), ""
+    )
+    return entry
+
+
+def _toggle_finding(entry):
+    active_user()
+    entries = st.session_state.setdefault("_findings", [])
+    if entry in entries:
+        entries.remove(entry)
+    elif len(entries) < MAX_FINDINGS:
+        entries.append(entry)
+    _invalidate_pdf()
+
+
+def _inspect_event(frame, row, timecol):
+    entry = _summary(row)
+    selected = st.session_state.get("_findings", [])
+    included = entry in selected
+    with st.container(border=True):
+        left, right = st.columns([3, 2])
+        left.markdown(f"#### Event #{int(row['Ref'])} · ID {row['Event ID']}")
+        left.text(f"{row['Description']}  ·  {row['Host'] or 'Host unknown'}")
+        right.button(
+            "Remove from report" if included else "Add event to report",
+            key="_ev_mark_" + str(row["Ref"]),
+            on_click=_toggle_finding,
+            args=(entry,),
+            disabled=not included and len(selected) >= MAX_FINDINGS,
             width="stretch",
-            hide_index=True,
-            column_config={
-                "Timestamp (PHT)": st.column_config.TextColumn("Timestamp (PHT)", width="medium"),
-                "Event ID": st.column_config.TextColumn("Event ID", width="small"),
-                "Provider": st.column_config.TextColumn("Provider", width="medium"),
-                "Description": st.column_config.TextColumn("Description", width="medium"),
-                "MITRE ATT&CK": st.column_config.TextColumn("MITRE ATT&CK", width="medium"),
-                "Forensic Details": st.column_config.TextColumn("Forensic Details", width="large"),
-            }
         )
-        csv_data = display_df.to_csv(index=False).encode('utf-8')
-        st.download_button("⬇️ Download Filtered View (.csv)", data=csv_data,
-                           file_name="evtx_forensic_timeline.csv", mime="text/csv")
+        right.caption(f"{len(selected)} of {MAX_FINDINGS} summaries in Incident Report")
+        if row["Review reason"]:
+            st.warning(row["Review reason"] + "  ·  ATT&CK reference " + row["MITRE ATT&CK"])
+        st.text(f"{row['Timestamp (PHT)'] or 'Unknown'} PHT   /   {row['Timestamp (UTC)'] or 'Unknown'} UTC")
+        st.text(
+            f"{row['Source']}   ·   Record {row['Record'] or 'unknown'}   ·   {row['Provider'] or 'Provider unknown'}"
+        )
+        useful = [
+            "Account",
+            "Logon type",
+            "Logon ID",
+            "Source IP",
+            "Source port",
+            "Destination IP",
+            "Destination port",
+            "Parent",
+            "Parent PID",
+            "Process",
+            "PID",
+            "Process GUID",
+            "Parent GUID",
+            "DNS name",
+            "File",
+        ]
+        lines = [f"{name:<17} {row[name]}" for name in useful if row[name]]
+        if lines:
+            st.code("\n".join(lines), language=None, wrap_lines=True)
+        if row["Command / script"]:
+            st.caption("Command or script excerpt · up to 4,000 characters")
+            st.code(row["Command / script"], language=None, wrap_lines=True)
+        with st.expander("Parsed event fields"):
+            st.code(
+                row["Forensic Details"] or "No event data fields available.", language=None, wrap_lines=True
+            )
+        st.markdown("#### Related activity on this host")
+        minutes = st.radio(
+            "Time window on either side",
+            [10, 30, 60, 120],
+            format_func=lambda m: f"±{m} min",
+            horizontal=True,
+            key="_ev_minutes",
+        )
+        st.caption(
+            "Searches all loaded events, including rows outside the filters. "
+            "Account and IP matches are context only. Events with no time require a process GUID link."
+        )
+        related = event_context(frame, row, minutes)
+        if related.empty:
+            st.caption("No matching records in the loaded evidence.")
+        else:
+            st.dataframe(
+                related[
+                    [
+                        "Ref",
+                        timecol,
+                        "Linked by",
+                        "Event ID",
+                        "Description",
+                        "Account",
+                        "Process",
+                        "Destination IP",
+                        "DNS name",
+                        "File",
+                    ]
+                ].head(200),
+                width="stretch",
+                hide_index=True,
+                height=min(300, 38 + 35 * len(related)),
+            )
+            if len(related) > 200:
+                st.caption(f"Showing 200 of {len(related):,} related records.")
+            st.download_button(
+                "Download related events (.csv)",
+                data=_csv_bytes(related.drop(columns=["_family", "_burst"])),
+                file_name=f"related_to_{row['Ref']}.csv",
+                mime="text/csv",
+            )
+
+
+def _timeline_panel(frame, index, lookups):
+    state = st.session_state
+    matched = (set(lookups) | set(state.get("_log_observables", {}))) & set(index)
+    refs = {n for value in matched for n in index[value]}
+    metrics = st.columns(4)
+    for col, label, number in zip(
+        metrics,
+        ("Events", "Hosts", "Review flags", "Events with IOC matches"),
+        (
+            len(frame),
+            frame["Host"].replace("", pd.NA).nunique(),
+            int(frame["Review reason"].ne("").sum()),
+            len(refs),
+        ),
+    ):
+        col.metric(label, f"{number:,}")
+    with st.expander("Sources and review criteria"):
+        if state.get("_ev_sources"):
+            st.dataframe(pd.DataFrame(state["_ev_sources"]), width="stretch", hide_index=True)
+        st.caption(
+            "Review flags are leads. Check sign-in authorization, service changes and process context. "
+            "A logon sequence requires at least five distinct failures before a success in ten minutes "
+            "for the same host, account, source IP and logon type. A success restarts the count. "
+            "Technique IDs are references, not findings of compromise. Unknown providers keep their own identity."
+        )
+        st.caption(
+            "Parsed fields are limited to 12,000 characters per event. Use the original logs for complete evidence. "
+            "Overlapping exports may contain repeated records."
+        )
+    mode = st.radio(
+        "Show",
+        ["All events", "Review flags", "Logons", "Processes", "Network & DNS", "IOC matches"],
+        horizontal=True,
+        key="_ev_filter_mode",
+        label_visibility="collapsed",
+    )
+    search, exact, clock = st.columns([2, 1.35, 1])
+    query = search.text_input(
+        "Keyword search",
+        key="_ev_filter_query",
+        max_chars=200,
+        placeholder="Process, command, user, IP, PID or record",
+    )
+    indicator = exact.text_input("Exact IP, domain or hash", key="_ev_filter_exact", max_chars=255)
+    zone = clock.radio("Display time", ["PHT", "UTC"], horizontal=True, key="_ev_filter_zone")
+    timecol = f"Timestamp ({zone})"
+    with st.expander("Filter by host, account, event ID or time"):
+        ca, cb, cc = st.columns(3)
+        ids = ca.multiselect("Event IDs", sorted(frame["Event ID"].unique(), key=int), key="_ev_filter_ids")
+        hosts = cb.multiselect("Hosts", sorted(set(frame["Host"]) - {""}), key="_ev_filter_host")
+        users = cc.multiselect("Accounts", sorted(set(frame["Account"]) - {""}), key="_ev_filter_users")
+        ca, cb = st.columns(2)
+        start = ca.text_input(
+            "From (" + zone + ")", key="_ev_filter_from_" + zone, placeholder="YYYY-MM-DD HH:MM:SS"
+        )
+        end = cb.text_input(
+            "Through (" + zone + ")", key="_ev_filter_to_" + zone, placeholder="YYYY-MM-DD HH:MM:SS"
+        )
+        st.caption("Times are inclusive. Switching time zones resets time fields.")
+    st.button("Reset filters", on_click=_reset_filters)
+    if mode == "IOC matches":
+        st.caption(
+            "Matched to your pasted indicators or earlier lookups in this session. No new searches are sent."
+        )
+    try:
+        bounds = _bounds(start, end, PHT if zone == "PHT" else UTC)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    scope = _filter_frame(frame, mode, refs, query, ids, hosts, users, timecol, bounds, indicator, index)
+    if scope.empty:
+        st.info("No events match this view. Clear the filters or try another indicator.")
+        return
+    row = _select_event(scope, timecol)
+    st.download_button(
+        "Download filtered timeline (.csv)",
+        data=_csv_bytes(scope.drop(columns=["_family", "_burst"])),
+        file_name="evtx_forensic_timeline.csv",
+        mime="text/csv",
+    )
+    st.caption(
+        "CSV exports include parsed details, which may contain sensitive values. Review before sharing."
+    )
+    _inspect_event(frame, row, timecol)
+
+
+def _load_training_events():
+    active_user()
+    if st.session_state.get("evtx_df") is None:
+        _set_timeline(sample_events(), [], [], demo=True)
+
+
+def _investigation_ui():
+    state = st.session_state
+    st.subheader("Windows event investigation")
+    st.caption(
+        "Upload approved Windows logs or paste a sanitized excerpt below. Data is processed on the app server. "
+        "This investigation view makes no external lookups."
+    )
+    loaded = state.evtx_df is not None
+    generation = state.get("_ev_generation", 0)
+    first, second = st.columns([1.15, 1])
+    files = first.file_uploader(
+        "Windows event logs (.evtx)",
+        type=["evtx"],
+        accept_multiple_files=True,
+        key=f"_ev_upload_{generation}",
+        help="Up to 12 files, 96 MiB total.",
+    )
+    with second:
+        wanted = st.multiselect(
+            "Limit event IDs before parsing (optional)",
+            sorted(COMMON_EVENT_DESCRIPTIONS, key=int),
+            format_func=lambda v: f"{v} · {COMMON_EVENT_DESCRIPTIONS[v]}",
+            key="_ev_parse_ids",
+        )
+        st.caption(
+            "Leave empty to include all event IDs. Load up to 50,000 events or 24 MiB of parsed detail."
+        )
+    if loaded:
+        st.caption(
+            "Parsing a new set replaces this timeline. Event summaries already added to the report are kept."
+        )
+    a, b, c = st.columns(3)
+    parse = a.button("Parse EVTX", disabled=not files, type="primary", width="stretch")
+    b.button("Load example", disabled=loaded, on_click=_load_training_events, width="stretch")
+    c.button("Clear timeline", disabled=not loaded and not files, on_click=_reset_timeline, width="stretch")
+    if parse:
+        activity("EVTX parsing requested")
+        with st.spinner("Reading events and linking related activity…"):
+            try:
+                rows, sources, notices = _read_events(files, set(wanted))
+                _set_timeline(rows, sources, notices)
+                if not loaded:
+                    st.rerun()
+            except Exception as exc:
+                msg = (
+                    str(exc)
+                    if type(exc) is ValueError
+                    and str(exc).startswith(("Choose 1–12", "Selection exceeds", "No readable events"))
+                    else "Could not parse this set. Check the EVTX files."
+                )
+                st.error(msg + (" The previous timeline is still shown." if loaded else ""))
+    frame = state.evtx_df
+    if frame is not None:
+        if state.get("_ev_sample"):
+            st.info(
+                "Training example · Synthetic events only. Clear this timeline before investigating a real case."
+            )
+        else:
+            st.text("Loaded: " + "  ·  ".join(item["File"] for item in state.get("_ev_sources", [])))
+        for notice in state.get("_ev_notices", []):
+            st.warning(notice)
+    index = state.get("_ev_index", {})
+    lookups = session_observables(state)
+    _ioc_panel(index, lookups, frame is not None)
+    if frame is not None and not frame.empty:
+        _timeline_panel(frame, index, lookups)
+
+
+with tab2:
+    _investigation_ui()
+
 
 # --- TAB 3: BULK IOC ANALYSIS ---
 with tab3:
@@ -1331,28 +2394,254 @@ with tab3:
                     st.error("Unable to read the CSV. Check its column names and encoding.")
 
 # --- TAB 4: INCIDENT REPORT GENERATION ---
-with tab4:
-    st.subheader("Executive Incident Report Generation")
-    st.write("Synthesize data from all investigation modules into a unified PDF brief.")
+NOTE_FORMAT = "soc-investigation-notes/v1"
+CASE_STATES = ("Open", "Investigating", "Awaiting validation", "Contained", "Closed")
+CASE_LEVELS = ("Unassigned", "Low", "Medium", "High", "Critical")
 
+
+def _case_document(state):
+    return {
+        "format": NOTE_FORMAT,
+        "ticket": state.get("report_case", ""),
+        "status": state.get("_case_status", CASE_STATES[0]),
+        "priority": state.get("_case_priority", CASE_LEVELS[0]),
+        "context": state.get("report_context", ""),
+        "next_steps": state.get("_case_next", ""),
+        "events": state.get("_findings", []),
+    }
+
+
+def _valid_string(value, limit, multiline=False):
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and not re.search(r"[\ud800-\udfff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", value)
+        and (multiline or not re.search(r"[\n\r\t]", value))
+    )
+
+
+def _open_document(blob):
+    if len(blob) > 256 * 1024:
+        raise ValueError("File too large")
+
+    def as_object(pairs):
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            raise ValueError("Duplicate keys")
+        return out
+
+    doc = json.loads(blob.decode("utf-8-sig"), object_pairs_hook=as_object)
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != set(_case_document({}))
+        or doc["format"] != NOTE_FORMAT
+        or doc["status"] not in CASE_STATES
+        or doc["priority"] not in CASE_LEVELS
+        or not _valid_string(doc["ticket"], 128)
+        or not _valid_string(doc["context"], 6000, True)
+        or not _valid_string(doc["next_steps"], 2000, True)
+        or not isinstance(doc["events"], list)
+        or len(doc["events"]) > MAX_FINDINGS
+    ):
+        raise ValueError("Invalid investigation")
+    for entry in doc["events"]:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != SUMMARY_FIELDS.keys()
+            or any(not _valid_string(entry[k], limit) for k, limit in SUMMARY_FIELDS.items())
+            or not entry["Event ID"].isdigit()
+            or not entry["Ref"].isdigit()
+            or (entry["Timestamp (UTC)"] and not _utc(entry["Timestamp (UTC)"]))
+            or (entry["Source SHA-256"] and not re.fullmatch("[a-f0-9]{64}", entry["Source SHA-256"]))
+        ):
+            raise ValueError("Invalid summary")
+    return doc
+
+
+def _switch_case(open_saved=False):
+    active_user()
+    state = st.session_state
+    if not state.get("_case_confirm"):
+        return
+    if open_saved:
+        try:
+            handle = state.get("_case_upload")
+            if handle is None or handle.size > 256 * 1024:
+                raise ValueError("Missing or oversized")
+            doc = _open_document(handle.getvalue())
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            state["_case_error"] = (
+                "Choose a valid investigation notes JSON file (up to 256 KiB). Your work was kept."
+            )
+            return
+    else:
+        doc = _case_document({})
+    # Keep only login, provider configuration, throttling and any unsaved team administration draft.
+    preserve = {
+        k: state[k]
+        for k in ("_team_login", "authenticated", "_vt_override", "_team_api", "_last_bulk_vt", "_team_draft")
+        if k in state
+    }
+    state.clear()
+    state.update(preserve)
+    state.update(
+        report_case=doc["ticket"],
+        report_context=doc["context"],
+        _case_priority=doc["priority"],
+        _case_status=doc["status"],
+        _case_next=doc["next_steps"],
+        _findings=doc["events"],
+        _case_imported=open_saved,
+        _case_result="Opened investigation notes." if open_saved else "Started a new investigation.",
+    )
+    activity("Investigation notes opened" if open_saved else "New investigation started")
+
+
+def _report_context(doc, imported, demo):
+    sections = [f"Status: {doc['status']}  |  Priority: {doc['priority']}"]
+    if demo or any(item["Source"] == "Training example" for item in doc["events"]):
+        sections.append("TRAINING MATERIAL: Includes synthetic example events.")
+    if doc["context"].strip():
+        sections.append(doc["context"].strip())
+    if doc["events"]:
+        if imported:
+            sections.append(
+                "Includes summaries from a handoff. Verify them against the original source logs."
+            )
+        sections.append("Selected events (UTC). Review flags require analyst validation.")
+        for item in doc["events"]:
+            details = [
+                item["Timestamp (UTC)"] or "Time unavailable",
+                item["Host"] or "Unknown host",
+                "ID " + item["Event ID"],
+                item["Description"],
+                item["Account"],
+                item["Source"],
+                "Record " + (item["Record"] or "unknown"),
+                item["Review reason"],
+            ]
+            trace = " -> ".join(x for x in (item["Parent"], item["Process"]) if x)
+            details.extend(
+                [
+                    trace,
+                    "Source IP " + item["Source IP"] if item["Source IP"] else "",
+                    "Destination IP " + item["Destination IP"] if item["Destination IP"] else "",
+                    item["DNS name"],
+                ]
+            )
+            sections.append(" | ".join(x for x in details if x))
+    if doc["next_steps"].strip():
+        sections.append("Handoff / next steps: " + doc["next_steps"].strip())
+    return "\n".join(sections)
+
+
+def _report_ui():
+    state = st.session_state
     analyst = identity["name"]
+    st.subheader("Incident report")
     st.text("Analyst · " + analyst + " (@" + identity["user"] + ")")
-    case = st.text_input("Case / ticket reference", key="report_case")
-    context = st.text_area("Investigation context (optional)", key="report_context")
-    if st.button("Generate Formal PDF Report"):
+    if note := state.pop("_case_result", ""):
+        st.success(note)
+    if msg := state.pop("_case_error", ""):
+        st.error(msg)
+    if state.get("_case_imported"):
+        st.info(
+            "Opened notes are unverified. Check event references against original evidence. "
+            "Reattach logs or run new IOC lookups to include fresh evidence in the PDF."
+        )
+    a, b, c = st.columns([1.4, 2, 1.6])
+    a.text_input("Case / ticket reference", key="report_case", max_chars=128, on_change=_invalidate_pdf)
+    b.radio("Case status", CASE_STATES, horizontal=True, key="_case_status", on_change=_invalidate_pdf)
+    c.radio("Priority", CASE_LEVELS, horizontal=True, key="_case_priority", on_change=_invalidate_pdf)
+    st.text_area(
+        "Investigation context (optional)",
+        key="report_context",
+        max_chars=6000,
+        height=120,
+        on_change=_invalidate_pdf,
+        placeholder="Summarize what happened, what you verified and what remains uncertain.",
+    )
+    st.text_area(
+        "Next steps for handoff",
+        key="_case_next",
+        max_chars=2000,
+        on_change=_invalidate_pdf,
+        placeholder="Who owns the next action? What evidence is still needed?",
+    )
+    doc = _case_document(state)
+    if doc["events"]:
+        st.markdown("#### Selected event summaries")
+        st.dataframe(pd.DataFrame(doc["events"]), width="stretch", hide_index=True)
+        with st.expander("Remove selected events"):
+            for i, entry in enumerate(doc["events"]):
+                st.button(
+                    f"Remove {i + 1} · Event {entry['Event ID']} · Reference {entry['Ref']}",
+                    key=f"_remove_summary_{i}",
+                    on_click=_toggle_finding,
+                    args=(entry,),
+                )
+    else:
+        st.caption("Select a row in EVTX Forensics and choose Add event to report to include its summary.")
+    demo = state.get("_ev_sample", False)
+    if demo or any(f["Source"] == "Training example" for f in doc["events"]):
+        st.warning("Includes training data. Start a new investigation below before using real evidence.")
+    st.caption(
+        "The PDF includes the current analyst, notes, selected summaries, this session’s IOC results "
+        "and counts for the entire loaded timeline. Display filters do not change the totals."
+    )
+    if st.button("Generate Formal PDF Report", type="primary"):
         activity("PDF generation requested")
         try:
-            st.session_state["generated_pdf"] = generate_pdf(
-                st.session_state.report_data, st.session_state.evtx_df,
-                {"analyst": analyst, "case": case, "context": context})
+            context = _report_context(doc, state.get("_case_imported", False), demo)
+            state["generated_pdf"] = generate_pdf(
+                state.report_data,
+                state.evtx_df,
+                {"analyst": analyst, "case": doc["ticket"], "context": context},
+            )
             st.success("Report generated. Review the findings before sharing.")
         except Exception:
-            st.session_state.pop("generated_pdf", None)
+            state.pop("generated_pdf", None)
             st.error("Could not generate the report. Check the report module and supplied data.")
-    if st.session_state.get("generated_pdf"):
-        st.download_button("Download incident report (.pdf)",
-                           data=st.session_state["generated_pdf"],
-                           file_name="SOC_Investigation_Report.pdf", mime="application/pdf")
+    if state.get("generated_pdf"):
+        st.download_button(
+            "Download incident report (.pdf)",
+            data=state["generated_pdf"],
+            file_name="SOC_Investigation_Report.pdf",
+            mime="application/pdf",
+        )
+
+    st.divider()
+    st.markdown("#### Save or resume an investigation")
+    st.caption(
+        "Save before logging out, refreshing or leaving the app. The JSON file contains ticket details, "
+        "notes and selected event summaries. It excludes raw logs, command lines, provider results and "
+        "account settings. Keep secrets out of notes. This file is unencrypted. Use approved storage only."
+    )
+    payload = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+    if doc["events"] or any(doc[name].strip() for name in ("ticket", "context", "next_steps")):
+        st.download_button(
+            "Save investigation notes (.json)",
+            data=payload,
+            file_name="investigation_notes.json",
+            mime="application/json",
+        )
+    with st.expander("Open saved notes or start a new investigation"):
+        st.caption(
+            "Opening notes starts a fresh session for evidence. Files are uploaded to the app server. "
+            "Only open approved files from trusted sources. Your signed-in identity and session keys are kept."
+        )
+        saved = st.file_uploader("Investigation notes (.json)", type=["json"], key="_case_upload")
+        confirm = st.checkbox(
+            "I saved what I need and can clear current notes, uploads, results and pending lookups.",
+            key="_case_confirm",
+        )
+        a, b = st.columns(2)
+        a.button("Open saved notes", on_click=_switch_case, args=(True,), disabled=not saved or not confirm)
+        b.button("Start new investigation", on_click=_switch_case, disabled=not confirm)
+
+
+with tab4:
+    _report_ui()
 
 
 if identity["admin"]:
