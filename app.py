@@ -49,6 +49,8 @@ if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
 
 if not st.session_state["authenticated"]:
+    for _vt_name in ("_vt_override", "_vt_entry", "_vt_batch", "_vt_notice"):
+        st.session_state.pop(_vt_name, None)
     st.title("🔒 Access Restricted")
     st.write("Please authenticate to access the SOC Triage Tool.")
     pwd_input = st.text_input("Password", type="password")
@@ -286,6 +288,8 @@ def query_virustotal(target, target_type, api_key):
 
 
 def render_virustotal_results(vt_data):
+    if isinstance(vt_data, dict) and vt_data.get("HTTP Status") in (401, 403, 429):
+        st.caption("Check the VirusTotal API key above or wait for your quota to reset. Select Analyze Target to retry.")
     with st.container(border=True):
         st.markdown("### VirusTotal Results")
         col1, col2 = st.columns(2)
@@ -397,6 +401,91 @@ if 'report_data' not in st.session_state:
 # ==============================================================================
 # Hidden API Configuration pulled directly from Streamlit Secrets
 vt_key = setting("VT_API_KEY")
+
+
+# --- VirusTotal key controls (vt-session-ui-v1) ---
+# This form is rendered only after the app's existing sign-in check.
+def _vt_set_session_key():
+    state = st.session_state
+    supplied = state.pop("_vt_entry", "").strip()
+    if not state.get("authenticated"):
+        return
+    if not supplied or len(supplied) > 256 or not supplied.isascii() or not supplied.isprintable() or " " in supplied:
+        state["_vt_notice"] = "Enter a key without spaces. Your previous selection is unchanged."
+        return
+    state["_vt_override"] = supplied
+    state["_vt_notice"] = "Session key selected. Your saved key is unchanged. The next lookup will check it."
+
+
+def _vt_restore_key():
+    st.session_state.pop("_vt_override", None)
+    st.session_state.pop("_vt_entry", None)
+    st.session_state["_vt_notice"] = "Session key cleared."
+
+
+def _vt_select_key(saved_key):
+    state = st.session_state
+    if not state.get("authenticated"):
+        return ""
+    custom = bool(state.get("_vt_override"))
+    label = "Session key" if custom else ("Saved key" if saved_key else "No key")
+    notice = state.pop("_vt_notice", "")
+    with st.expander("🔑 VirusTotal API key · " + label,
+                     expanded=bool(state.get("_vt_batch") or notice or not (custom or saved_key))):
+        st.caption("Applies to single and bulk VirusTotal lookups in this session. "
+                   "The key goes to this app server and VirusTotal. Sign out to clear it. Use only an approved key.")
+        with st.form("_vt_change_key", clear_on_submit=True):
+            st.text_input("Replacement VirusTotal API key", key="_vt_entry", type="password",
+                          autocomplete="off", placeholder="Paste your key here")
+            st.form_submit_button("Use for this session", on_click=_vt_set_session_key)
+        if custom:
+            st.button("Restore saved key" if saved_key else "Clear session key",
+                      key="_vt_restore", on_click=_vt_restore_key)
+        if notice:
+            st.info(notice)
+    return state.get("_vt_override") or saved_key
+
+
+vt_key = _vt_select_key(vt_key)
+# --- End of VirusTotal key controls ---
+
+
+# Keep the original list and completed results across a manual retry. No keys go into the batch.
+def _vt_pause_or_finish(iocs, cache, stop_reason, resumed):
+    state = st.session_state
+    state.pop("generated_pdf", None)
+    if stop_reason:
+        done = {item: row for item, row in cache.items()
+                if row.get("HTTP Status") not in (401, 403, 429)}
+        limited = any(row.get("HTTP Status") == 429 for row in cache.values())
+        state["_vt_batch"] = {"items": list(iocs), "completed": done,
+                              "reason": str(stop_reason), "limited": limited}
+    else:
+        state.pop("_vt_batch", None)
+    if stop_reason or resumed:
+        st.rerun()
+
+
+def _vt_discard_queue():
+    st.session_state.pop("_vt_batch", None)
+
+
+def _vt_resume_prompt():
+    checkpoint = st.session_state.get("_vt_batch")
+    if not checkpoint:
+        return False
+    guidance = ("Wait for your quota to reset or choose an authorized key above."
+                if checkpoint.get("limited") else
+                "Check your access and update the VirusTotal API key above.")
+    st.warning("Batch paused. " + checkpoint["reason"].rstrip(".") + ". " + guidance)
+    st.caption("Resume uses the original batch, including the interrupted indicator. "
+               "Completed lookups are kept. To use edited input, discard the queue first. "
+               "Closing or reloading the page can end this session.")
+    primary, secondary = st.columns(2)
+    resume = primary.button("Resume pending lookups", key="_vt_resume", type="primary")
+    secondary.button("Discard pending queue", key="_vt_discard", on_click=_vt_discard_queue)
+    return resume
+
 abuse_key = setting("ABUSE_API_KEY")
 urlscan_key = setting("URLSCAN_API_KEY")
 otx_key = setting("OTX_API_KEY")
@@ -657,7 +746,10 @@ with tab3:
                 "approved for sharing. Remove internal names, credentials and URL tokens.")
         bulk_input = st.text_area("Paste indicators (one per line: IPs, Domains, URLs, Hashes)")
 
-        if st.button("Run Bulk Analysis"):
+        _vt_continue = _vt_resume_prompt()
+        if _vt_continue:
+            bulk_input = "\n".join(st.session_state["_vt_batch"]["items"])
+        if st.button("Run Bulk Analysis", disabled="_vt_batch" in st.session_state) or _vt_continue:
             if not vt_key:
                 st.error("VirusTotal API Key is required.")
 
@@ -667,7 +759,7 @@ with tab3:
             else:
                 iocs = [line.strip() for line in bulk_input.split('\n') if line.strip()]
                 results = []
-                cache = {}
+                cache = dict(st.session_state["_vt_batch"]["completed"]) if _vt_continue else {}
                 stop_reason = None
                 prog = st.progress(0)
                 status = st.empty()
@@ -701,7 +793,7 @@ with tab3:
                         st.session_state["_last_bulk_vt"] = time.monotonic()
                         vt_data = query_virustotal(ioc, ioc_type, vt_key)
                         cache[ioc] = vt_data
-                        if vt_data.get("HTTP Status") in (401, 429):
+                        if vt_data.get("HTTP Status") in (401, 403, 429):
                             stop_reason = vt_data["Vendors"]
 
                     results.append({
@@ -736,6 +828,7 @@ with tab3:
                 }
                 st.session_state.report_data["bulk_summary"] = summary
                 st.session_state.bulk_results = bulk_df
+                _vt_pause_or_finish(iocs, cache, stop_reason, _vt_continue)
 
         if "bulk_results" in st.session_state:
             bulk_df = st.session_state.bulk_results
