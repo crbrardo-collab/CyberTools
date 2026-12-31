@@ -324,7 +324,7 @@ except ImportError:
 from collections import defaultdict
 from io import StringIO
 from pathlib import PureWindowsPath
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import csv
 
 SECURITY_EVENTS = {
@@ -1529,11 +1529,11 @@ abuse_key = _provider_overrides.get("ABUSE_API_KEY") or personal_key("ABUSE_API_
 urlscan_key = _provider_overrides.get("URLSCAN_API_KEY") or personal_key("URLSCAN_API_KEY")
 otx_key = _provider_overrides.get("OTX_API_KEY") or personal_key("OTX_API_KEY")
 
-_tab_titles = ["🌐 Single IOC Intel", "📂 EVTX Forensics", "🗂️ Bulk IOC Analysis", "📄 Incident Report"]
+_tab_titles = ["🌐 Single IOC Intel", "📂 EVTX Forensics", "🗂️ Bulk IOC Analysis", "🛡️ WAF / JSON", "📄 Incident Report"]
 if identity["admin"]:
     _tab_titles.append("👥 Team admin")
 _tabs = st.tabs(_tab_titles)
-tab1, tab2, tab3, tab4 = _tabs[:4]
+tab1, tab2, tab3, waf_tab, tab4 = _tabs[:5]
 
 # --- TAB 1: SINGLE IOC INTEL & FILE HASH GENERATOR ---
 with tab1:
@@ -2393,6 +2393,1222 @@ with tab3:
                 except (ValueError, KeyError, IndexError, pd.errors.ParserError, pd.errors.EmptyDataError):
                     st.error("Unable to read the CSV. Check its column names and encoding.")
 
+# --- WAF / JSON INVESTIGATION ---
+WAF_LIMIT_BYTES = 32 * 1024 * 1024
+WAF_LIMIT_ROWS = 50000
+WAF_LIMIT_FIELDS = 80
+WAF_LIMIT_TEXT = 32 * 1024 * 1024
+_WAF_PHT = timezone(timedelta(hours=8))
+_WAF_UTC = timezone.utc
+
+
+class LogInputError(ValueError):
+    """Safe to show the user. Do not interpolate log data into error messages."""
+
+
+def _log_pairs(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise LogInputError("Duplicate JSON field names. Correct the export before importing it.")
+    return obj
+
+
+def _reject_constant(value):
+    raise LogInputError("The export contains a non-standard numeric value.")
+
+
+def _load_json(text):
+    return json.loads(text, object_pairs_hook=_log_pairs, parse_constant=_reject_constant)
+
+
+def _check_json_depth(text):
+    # Streamlit can run with a higher Python recursion limit. Limit nesting before decoding.
+    depth = 0
+    quoted = False
+    for m in re.finditer(r'["{}\[\]]', text):
+        char = m[0]
+        if char == '"':
+            pos = m.start() - 1
+            while pos >= 0 and text[pos] == "\\":
+                pos -= 1
+            if (m.start() - pos) % 2:
+                quoted = not quoted
+        elif not quoted:
+            if char in "[{":
+                depth += 1
+                if depth > 64:
+                    raise LogInputError("JSON exceeds 64 levels of nesting. Use a simpler export.")
+            else:
+                depth -= 1
+                if depth < 0:
+                    raise LogInputError("Unexpected closing bracket. Verify the JSON format.")
+
+
+def _log_documents(data, line_mode=False):
+    if len(data) > WAF_LIMIT_BYTES:
+        raise LogInputError("Input exceeds 32 MiB. Split the export into smaller files.")
+    try:
+        codec = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        text = data.decode(codec).strip()
+    except UnicodeError:
+        raise LogInputError("Use UTF-8 JSON or UTF-16 with a byte order mark.") from None
+    if not text:
+        raise LogInputError("Empty file. Choose a JSON export containing records.")
+    if text.count("{") + text.count("[") + text.count(",") > 2_000_000:
+        raise LogInputError("The export is too complex. Split it into smaller files.")
+    _check_json_depth(text)
+    try:
+        if not line_mode:
+            try:
+                yield _load_json(text)
+                return
+            except json.JSONDecodeError as exc:
+                if exc.msg != "Extra data" or "\n" not in text:
+                    raise LogInputError(f"Invalid JSON at line {exc.lineno}, column {exc.colno}.") from None
+        for no, line in enumerate(text.split("\n"), 1):
+            if not line.strip():
+                continue
+            try:
+                yield _load_json(line)
+            except json.JSONDecodeError as exc:
+                raise LogInputError(
+                    f"Invalid JSON line {no}, column {exc.colno}. Correct the line and import again."
+                ) from None
+    except LogInputError:
+        raise
+    except (ValueError, RecursionError, OverflowError):
+        raise LogInputError("The file contains an invalid number or excessive nesting.") from None
+
+
+def _unwrap_log(obj):
+    # Only unwrap an envelope at the root. An event's own arrays describe that request.
+    for _ in range(5):
+        if not isinstance(obj, dict) or any(
+            k in obj
+            for k in ("request_id", "ip", "method", "remote_addr", "blocked", "path", "url", "request_uri")
+        ):
+            break
+        next_obj = next(
+            (
+                obj[k]
+                for k in (
+                    "requests",
+                    "records",
+                    "events",
+                    "logs",
+                    "results",
+                    "items",
+                    "rows",
+                    "hits",
+                    "data",
+                    "result",
+                )
+                if isinstance(obj.get(k), list)
+                or (
+                    isinstance(obj.get(k), dict)
+                    and any(
+                        isinstance(obj[k].get(x), (list, dict))
+                        for x in (
+                            "hits",
+                            "requests",
+                            "events",
+                            "data",
+                            "records",
+                            "logs",
+                            "results",
+                            "items",
+                            "rows",
+                        )
+                    )
+                )
+            ),
+            None,
+        )
+        if next_obj is None:
+            break
+        obj = next_obj
+    return obj if isinstance(obj, list) else [obj]
+
+
+def _log_rows(data, line_mode=False):
+    n = 0
+    for doc in _log_documents(data, line_mode):
+        for item in _unwrap_log(doc):
+            n += 1
+            if n > WAF_LIMIT_ROWS:
+                raise LogInputError("More than 50,000 records. Split the export into smaller files.")
+            if isinstance(item, dict) and isinstance(item.get("_source"), dict):
+                item = item["_source"]
+            if not isinstance(item, dict) or not item:
+                raise LogInputError(f"Record {n} must be a non-empty JSON object.")
+            yield n, item
+    if not n:
+        raise LogInputError("No request records found in this export.")
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+_SECRET_NAME = re.compile(
+    r"(?i)(?:authorization|proxyauth|authheader|bearer|cookie|secret|password|passwd|passphrase|credential|session|jwt|token|apikey|privatekey|publickey|signature|clientkey|email|phone|xauth|accesskey|formdata|formfields|postdata|payload|arguments|parameters|querystring|rawrequest|rawresponse|requestheaders|responseheaders|requestbody|responsebody)"
+)
+_SECRET_WORDS = {
+    "header",
+    "headers",
+    "query",
+    "args",
+    "params",
+    "body",
+    "content",
+    "form",
+    "auth",
+    "authentication",
+    "key",
+    "pwd",
+    "pass",
+    "passcode",
+    "datauri",
+    "passwordhash",
+    "post",
+    "loginpassword",
+    "referer",
+    "referrer",
+    "waapid",
+    "urlquery",
+    "raw",
+    "postbody",
+    "requestdata",
+    "responsedata",
+    "formvalues",
+    "username",
+    "pin",
+    "otp",
+    "postargs",
+    "requestparameters",
+    "extradata",
+    "extra",
+    "pathparts",
+    "rbzsessionid",
+}
+_SECRET_VALUE = re.compile(
+    r"(?i)(?:\b(?:bearer|basic)\s+[a-z0-9+/_=.-]{4,}|(?:token|secret|passw(?:or)?d|api[_-]?key|authorization|cookie|session(?:id)?)\s*[:=]|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+\.|-----BEGIN [^\r\n]{0,32}PRIVATE KEY|(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[a-z0-9_-]{12,})"
+)
+_SENSITIVE_PATH = re.compile(
+    r"(?i)^(?:reset[-_]?password|bearer|session|tokens?|verify|confirmation|api[-_]?key|password|secret|access[-_]?token|auth[-_]?token|code|otp|signature|invite|password-reset|magic[-_]?link)$"
+)
+_URL_IN_TEXT = re.compile(r"(?i)(?:https?|hxxps?)://[^\s<>]+")
+_REDACT = "[hidden]"
+
+
+def _secret_field(key):
+    if not isinstance(key, str):
+        return False
+    compact = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+    return (
+        compact in _SECRET_WORDS
+        or compact.endswith(("headers", "body", "otp", "apikey"))
+        or bool(_SECRET_NAME.search(compact))
+    )
+
+
+def _plain(value, limit=256):
+    if not isinstance(value, (str, int, float, bool)):
+        return ""
+    text = _CONTROL.sub(" ", str(value)[:4096]).strip()
+    if _SECRET_VALUE.search(text):
+        return _REDACT
+    text = _URL_IN_TEXT.sub("[URL omitted]", text)
+    text = re.sub(r"\?[^\s]*", "?[omitted]", text)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _get_log(item, *names):
+    for name in names:
+        v = item
+        for key in name.split("."):
+            v = v.get(key) if isinstance(v, dict) else None
+        if v is not None and v != "" and v != "-":
+            return v
+    return None
+
+
+def _flag(value):
+    if isinstance(value, (bool, int, str, float)):
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on", "y", "1.0"):
+            return True
+        if text in ("0", "false", "no", "off", "n", "0.0"):
+            return False
+    return None
+
+
+def _log_ip(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()[:128]
+    if "%" in text:
+        return ""
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}", text):
+        text = text.rsplit(":", 1)[0]
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    try:
+        addr = ipaddress.ip_address(text)
+        return str(getattr(addr, "ipv4_mapped", None) or addr)
+    except ValueError:
+        return ""
+
+
+def _request_target(item):
+    path = _get_log(
+        item,
+        "path",
+        "request_path",
+        "uri_path",
+        "url.path",
+        "request.path",
+        "http.request.path",
+        "request_uri",
+        "uri",
+        "url.full",
+        "request.url",
+        "url",
+        "request",
+    )
+    first = ""
+    url = path.strip()[:8192] if isinstance(path, str) else ""
+    match = re.match(r"^([a-zA-Z]{2,15})\s+(\S+)(?:\s+HTTP/\S+)?$", url)
+    if match:
+        first, url = match.groups()
+    # Avoid handing sensitive request targets to URL parsers with process-wide caches.
+    name = ""
+    url = re.split(r"[?#;]|%3f|%23", url, maxsplit=1, flags=re.I)[0]
+    base = re.match(r"(?i)^(?:https?:)?//([^/]*)(/.*)?$", url)
+    if base:
+        name = base[1].rsplit("@", 1)[-1]
+        url = base[2] or "/"
+    rawhost = _get_log(
+        item,
+        "host.name",
+        "host",
+        "authority",
+        "domain_name",
+        "http_host",
+        "server_name",
+        "request.host",
+        "url.domain",
+        "domain",
+    )
+    host = rawhost if isinstance(rawhost, str) else name or ""
+    host = host.rsplit("@", 1)[-1].strip()[:256]
+    if not re.fullmatch(r"[a-zA-Z0-9._:\[\]-]{1,255}", host):
+        host = ""
+    method = _plain(
+        _get_log(item, "method", "request_method", "http_method", "request.method", "http.request.method")
+        or first,
+        18,
+    ).upper()
+    return host.lower(), method if re.fullmatch(r"[A-Z-]{1,16}", method) else "", _safe_path(url)
+
+
+def _safe_path(value):
+    path = re.split(r"[?#;]|%3f|%23", value, maxsplit=1, flags=re.I)[0]
+    if not path:
+        return ""
+    safe = []
+    hide = False
+    for component in path.split("/")[:48]:
+        decoded = unquote(component[:2048])
+        if (
+            hide
+            or len(component) > 80
+            or re.search(
+                r"(?i)(?:[0-9]{7,}|^[a-f0-9-]{24,}$|^[a-z0-9._~-]{28,}$|[@=\\?#;]|%[a-f0-9]{2}|[/])", decoded
+            )
+            or _SECRET_VALUE.search(decoded)
+        ):
+            safe.append(_REDACT)
+        else:
+            safe.append(_CONTROL.sub(" ", component))
+        hide = bool(_SENSITIVE_PATH.fullmatch(decoded))
+    return "/".join(safe)[:600]
+
+
+def _to_log_time(v, assumed_utc=True):
+    if v is None or isinstance(v, (dict, list, bool)):
+        return None
+    value = str(v).strip()[:64]
+    if value.endswith(" UTC"):
+        value = value[:-4] + "+00:00"
+    try:
+        if re.fullmatch(r"\d{9,19}(?:\.\d+)?", value):
+            whole, _, fraction = value.partition(".")
+            scale = 9 if len(whole) >= 19 else 6 if len(whole) >= 16 else 3 if len(whole) >= 13 else 0
+            if scale:
+                fraction = whole[-scale:] + fraction
+                whole = whole[:-scale]
+            dt = datetime.fromtimestamp(int(whole), _WAF_UTC).replace(
+                microsecond=int((fraction + "000000")[:6])
+            )
+        else:
+            try:
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                dt = datetime.strptime(value.strip("[]"), "%d/%b/%Y:%H:%M:%S %z")
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_WAF_UTC if assumed_utc else _WAF_PHT)
+            dt = dt.astimezone(_WAF_UTC)
+        dt.astimezone(_WAF_PHT)
+        return dt
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _http(value):
+    if isinstance(value, dict):
+        value = value.get("status", value.get("status_code"))
+    if isinstance(value, (dict, list)):
+        return ""
+    text = str(value or "").strip()
+    return text if re.fullmatch(r"[1-5][0-9]{2}", text) else ""
+
+
+def _upstream(item):
+    raw = _get_log(
+        item,
+        "upstream_status",
+        "origin_status",
+        "origin_status_code",
+        "upstream.status",
+        "origin.status",
+        "upstreamStatus",
+        "response.upstream_status",
+        "backend_status",
+    )
+    if not raw:
+        raw = item.get("upstream_data")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = re.split(r"[,;:|]", raw.strip("[] "), maxsplit=100)
+    values = raw if isinstance(raw, list) else [raw]
+    if len(values) > 100:
+        raise LogInputError("A request contains more than 100 upstream statuses. Inspect the source file.")
+    return [_http(v) or "-" for v in values]
+
+
+def _label_list(values, wanted=("name", "type")):
+    entries = values if isinstance(values, list) else [values]
+    parts = []
+    for item in entries[:20]:
+        if isinstance(item, dict):
+            label = " / ".join(dict.fromkeys(_plain(item.get(k), 110) for k in wanted if item.get(k)))
+        else:
+            label = _plain(item, 450)
+        if label and label not in parts and label != "-":
+            parts.append(label)
+    return " | ".join(parts)[:450]
+
+
+def _waf_shape(item):
+    traffic = (
+        "ip",
+        "remote_addr",
+        "source_ip",
+        "client_ip",
+        "clientIp",
+        "src_ip",
+        "source.ip",
+        "client.ip",
+        "http.request.method",
+        "method",
+        "http_method",
+        "request_method",
+        "request.method",
+        "request_uri",
+        "request.url",
+        "request.client_ip",
+        "request_path",
+        "uri",
+        "url",
+        "path",
+        "request.path",
+    )
+    decision = (
+        "blocked",
+        "is_blocked",
+        "result",
+        "block_reason",
+        "monitor",
+        "challenge",
+        "upstream_status",
+        "upstream_data",
+        "origin_status",
+        "status",
+        "status_code",
+        "response_status",
+        "http.response.status_code",
+        "request_id",
+        "action",
+        "response.status",
+        "http_status",
+        "response_code",
+        "response.status_code",
+        "statusCode",
+        "waf.blocked",
+        "waf.action",
+        "decision",
+        "disposition",
+    )
+    return any(_get_log(item, k) is not None for k in traffic) and any(
+        _get_log(item, k) is not None for k in decision
+    )
+
+
+def _select_waf(item, assumed_utc=True):
+    """Return a reduced field list. Do not copy raw headers, arguments, bodies or cookie/session values."""
+    host, method, path = _request_target(item)
+    ip = _log_ip(
+        _get_log(
+            item,
+            "ip",
+            "remote_addr",
+            "client_ip",
+            "source_ip",
+            "clientIp",
+            "src_ip",
+            "client.ip",
+            "source.ip",
+            "request.client_ip",
+        )
+    )
+    stamp = None
+    for key in (
+        "timestamp",
+        "@timestamp",
+        "time",
+        "time_period",
+        "datetime",
+        "time_local",
+        "date",
+        "ts",
+        "event_time",
+    ):
+        stamp = _to_log_time(item.get(key), assumed_utc)
+        if stamp:
+            break
+    status = _http(
+        _get_log(
+            item,
+            "status",
+            "status_code",
+            "response_status",
+            "http_status",
+            "http.response.status_code",
+            "response.status",
+            "response.status_code",
+            "response_code",
+            "statusCode",
+        )
+    )
+    result = _plain(_get_log(item, "result", "disposition", "action", "waf.action", "decision"), 80)
+    reason = _label_list(_get_log(item, "block_reasons", "block_reason", "waf.reason"))
+    reason = reason or _label_list(item.get("reason"))
+    monitor = _label_list(item.get("monitor_reasons"))
+    rule_parts = []
+    for key in (
+        "acl_triggers",
+        "rl_triggers",
+        "cf_triggers",
+        "gf_triggers",
+        "gn_triggers",
+        "cf_restrict_triggers",
+        "dr_triggers",
+        "triggers",
+        "rules",
+        "rule_name",
+        "rule_id",
+        "waf.rule",
+    ):
+        name = _label_list(_get_log(item, key), ("trigger_name", "rule_name", "ruleid", "action"))
+        if name and name not in rule_parts:
+            rule_parts.append(name)
+    reqid = _plain(_get_log(item, "request_id", "requestId", "id", "trace_id", "request.id"), 140)
+    if not re.fullmatch(r"[a-zA-Z0-9:._-]{1,128}", reqid) or reqid.startswith("eyJ"):
+        reqid = ""
+    return {
+        "timestamp": stamp.isoformat(timespec="microseconds").replace("+00:00", "Z") if stamp else "",
+        "ip": ip,
+        "method": method,
+        "host": host,
+        "path": path,
+        "status": status,
+        "upstream_status": _upstream(item),
+        "result": result,
+        "blocked": _flag(_get_log(item, "blocked", "is_blocked", "waf.blocked")),
+        "monitor": _flag(_get_log(item, "monitor", "monitored", "is_monitored")),
+        "challenge": _flag(item.get("challenge")),
+        "ichallenge": _flag(item.get("ichallenge")),
+        "bot": _flag(_get_log(item, "bot", "is_bot")),
+        "reason": reason,
+        "monitor_reasons": monitor,
+        "triggers": " | ".join(rule_parts)[:500],
+        "request_id": reqid,
+        "country": _plain(
+            _get_log(
+                item,
+                "country.name",
+                "country",
+                "geoip_country_name",
+                "geoip_country_code",
+                "country_code",
+                "geo.country_name",
+            ),
+            80,
+        ),
+        "organization": _plain(_get_log(item, "organization", "org", "asn_org"), 120),
+        "asn": _plain(item.get("asn"), 24),
+        "user_agent": _plain(
+            _get_log(
+                item, "user_agent.original", "user_agent", "http_user_agent", "userAgent", "http.user_agent"
+            ),
+            300,
+        ),
+    }
+
+
+def _waf_outcome(r):
+    # Treat client status, upstream responses and enforcement as independent evidence.
+    tag = " ".join(re.sub("[_-]", " ", r["result"].lower()).split())
+    if tag in {
+        "blocked by origin",
+        "blocked by upstream",
+        "origin block",
+        "origin blocked",
+        "blocked by application",
+        "upstream blocked",
+    }:
+        return "Conflict" if r["blocked"] is True else "Origin block"
+    if tag in {
+        "blocked by waap",
+        "blocked by waf",
+        "waf block",
+        "blocked by reblaze",
+        "waap block",
+        "blocked",
+        "block",
+        "deny",
+        "denied",
+        "reject",
+        "rejected",
+    }:
+        return "Conflict" if r["blocked"] is False else "WAF block"
+    if tag in {"passed", "pass", "allowed", "allow", "accepted"}:
+        return "Conflict" if r["blocked"] is True else "Passed"
+    if r["blocked"] is True:
+        return "WAF block"
+    if r["challenge"] or r["ichallenge"] or tag in {"challenged", "challenge", "interactive challenge"}:
+        return "Challenge"
+    if r["blocked"] is False:
+        return "No WAF block"
+    return "Unknown"
+
+
+def _generic_value(obj, depth=0):
+    """A limited preview of other JSON documents. Treat key-based masking as best effort."""
+    if depth >= 6:
+        return "[depth limit]"
+    if isinstance(obj, dict):
+        if any(_secret_field(obj.get(k, "")) for k in ("name", "key", "field")):
+            return _REDACT
+        result = {}
+        for i, (k, v) in enumerate(obj.items()):
+            if i >= WAF_LIMIT_FIELDS:
+                result["…"] = "[more fields]"
+                break
+            if _secret_field(k):
+                continue
+            k = _plain(k, 90)
+            if k.lower() in ("url", "request_uri", "uri", "path", "request_url"):
+                host, method, path = _request_target({"url": v})
+                result[k] = host + path
+            else:
+                result[k] = _generic_value(v, depth + 1)
+        return result
+    if isinstance(obj, list):
+        return [_generic_value(v, depth + 1) for v in obj[:25]] + (["[more items]"] if len(obj) > 25 else [])
+    if isinstance(obj, str):
+        if obj.lstrip().startswith(("{", "[")):
+            return "[embedded content omitted]"
+        return _plain(obj, 500)
+    return _plain(obj, 64) if obj is not None else None
+
+
+# Session-only WAF analysis. Server never contacts a host from the data.
+def _waf_demo():
+    events = []
+    for i, (ip, method, path, outcome, code, origin, monitor) in enumerate(
+        [
+            ("198.51.100.9", "GET", "/login", "Passed", 200, [200], False),
+            ("198.51.100.9", "POST", "/login", "Blocked by origin", 403, [403], True),
+            ("198.51.100.9", "POST", "/login", "Blocked by WAAP", 473, [], True),
+            ("192.0.2.35", "GET", "/account", "Passed", 200, [403], False),
+            ("192.0.2.35", "GET", "/assets/logo.svg", "Passed", 200, [200], False),
+            ("203.0.113.10", "GET", "/health", "Passed", 200, [503, 200], False),
+        ],
+        1,
+    ):
+        blocked = outcome == "Blocked by WAAP"
+        events.append(
+            {
+                "soc_training_example": True,
+                "timestamp": f"2026-01-02T00:15:{i:02d}.000000Z",
+                "request_id": f"demo-{i:03d}",
+                "ip": ip,
+                "method": method,
+                "host": "portal.example",
+                "path": path,
+                "blocked": blocked,
+                "result": outcome,
+                "status": code,
+                "upstream_status": origin,
+                "monitor": monitor,
+                "bot": i == 6,
+                "challenge": False,
+                "reason": "Request limit" if blocked else None,
+                "monitor_reasons": [{"name": "Login frequency", "type": "Rate limit"}] if monitor else [],
+                "gf_triggers": [{"rule_name": "Demo login threshold", "action": "Monitor"}]
+                if monitor
+                else [],
+                "country": "PH",
+                "user_agent": "Example browser" if i != 6 else "Example health check",
+            }
+        )
+    return json.dumps(events, indent=2).encode()
+
+
+def _flag_label(flag):
+    return "Yes" if flag is True else "No" if flag is False else "Unknown"
+
+
+def _waf_record(r, label, n):
+    stamp = _to_log_time(r["timestamp"])
+    statuses = r["upstream_status"]
+    final = statuses[-1] if statuses and statuses[-1] != "-" else ""
+    comparison = "Unavailable"
+    if final and r["status"]:
+        comparison = "Same" if final == r["status"] else "Different"
+    return {
+        "File": label,
+        "Record": n,
+        "Time (UTC)": _display_time(stamp, UTC),
+        "Time (PHT)": _display_time(stamp, PHT),
+        "Source IP": r["ip"],
+        "Method": r["method"],
+        "Host": r["host"],
+        "Path": r["path"],
+        "Outcome": _waf_outcome(r),
+        "Client HTTP": r["status"],
+        "Upstream": " → ".join(statuses),
+        "Last upstream": final,
+        "Comparison": comparison,
+        "Monitor": _flag_label(r["monitor"]),
+        "Bot": _flag_label(r["bot"]),
+        "Result": r["result"],
+        "Blocked flag": _flag_label(r["blocked"]),
+        "Reason": r["reason"],
+        "Monitor reasons": r["monitor_reasons"],
+        "Rules": r["triggers"],
+        "Request ID": r["request_id"],
+        "User agent": r["user_agent"],
+        "Country": r["country"],
+        "Organization": r["organization"],
+        "ASN": r["asn"],
+        "Challenge": _flag_label(r["challenge"]),
+        "Interactive challenge": _flag_label(r["ichallenge"]),
+    }
+
+
+def _waf_batch(files, assumed_utc=True):
+    if not 1 <= len(files) <= 12 or sum(len(b) for _, b in files) > WAF_LIMIT_BYTES:
+        raise LogInputError("Choose up to 12 files totaling at most 32 MiB.")
+    rows, general, sources, notices = [], [], [], []
+    seen = {}
+    budget = 0
+    training = False
+    for i, (name, data) in enumerate(files, 1):
+        fingerprint = hashlib.sha256(data).hexdigest()
+        label = f"File {i}"
+        if fingerprint in seen:
+            notices.append(f"{label} is identical to {seen[fingerprint]} and was skipped.")
+            continue
+        seen[fingerprint] = label
+        before, other = len(rows), len(general)
+        try:
+            for n, obj in _log_rows(data, name.lower().endswith((".jsonl", ".ndjson"))):
+                if len(rows) + len(general) >= WAF_LIMIT_ROWS:
+                    raise LogInputError("The combined limit is 50,000 records. Split the batch.")
+                training = training or obj.get("soc_training_example") is True
+                if _waf_shape(obj):
+                    entry = _waf_record(_select_waf(obj, assumed_utc), label, n)
+                    rows.append(entry)
+                    budget += sum(len(str(x).encode("utf-8")) for x in entry.values())
+                else:
+                    cleaned = _generic_value(obj)
+                    preview = json.dumps(cleaned, ensure_ascii=False)
+                    if len(preview) > 16000:
+                        preview = json.dumps(
+                            {"Preview": preview[:15900] + "… [truncated]"}, ensure_ascii=False
+                        )
+                    general.append({"File": label, "Record": n, "Preview": preview})
+                    budget += len(preview.encode("utf-8"))
+                if budget > WAF_LIMIT_TEXT:
+                    raise LogInputError("The extracted fields exceed 32 MiB. Use smaller batches.")
+        except LogInputError as exc:
+            raise LogInputError(f"{label} · {exc}") from None
+        except (ValueError, OverflowError, UnicodeError, RecursionError, TypeError, IndexError):
+            raise LogInputError(f"{label} contains unsupported values. Verify the original export.") from None
+        sources.append(
+            {
+                "File": label,
+                "Requests": len(rows) - before,
+                "Other records": len(general) - other,
+                "SHA-256": fingerprint,
+            }
+        )
+    frame = pd.DataFrame(rows)
+    if rows:
+        frame = frame.sort_values("Time (UTC)", key=lambda s: s.replace("", "~"), kind="stable").reset_index(
+            drop=True
+        )
+        missing = int(frame["Time (UTC)"].eq("").sum())
+        if missing:
+            notices.append(f"{missing:,} requests have no usable timestamp. Time filters exclude them.")
+        conflict = int(frame["Outcome"].eq("Conflict").sum())
+        if conflict:
+            notices.append(
+                f"{conflict:,} records have conflicting result and blocked fields. Review them separately."
+            )
+        count = int(frame.loc[frame["Request ID"].ne(""), "Request ID"].duplicated().sum())
+        if count:
+            notices.append(
+                f"{count:,} repeated request IDs. All rows from non-identical files count, including repeats."
+            )
+    return {
+        "frame": frame,
+        "other": pd.DataFrame(general),
+        "sources": sources,
+        "notices": notices,
+        "demo": training,
+        "assumed": "UTC" if assumed_utc else "PHT",
+    }
+
+
+def _waf_filter(df, view, query, source, filters, timecol, bounds, known):
+    if view == "Session IP matches":
+        df = df[df["Source IP"].isin(known)]
+    elif view == "Challenges":
+        df = df[
+            df["Challenge"].eq("Yes") | df["Interactive challenge"].eq("Yes") | df["Outcome"].eq("Challenge")
+        ]
+    elif view != "All requests":
+        column, target = {
+            "WAF blocks": ("Outcome", "WAF block"),
+            "Origin blocks": ("Outcome", "Origin block"),
+            "Monitored": ("Monitor", "Yes"),
+            "Bot flagged": ("Bot", "Yes"),
+            "Different HTTP statuses": ("Comparison", "Different"),
+            "No upstream status": ("Last upstream", ""),
+        }[view]
+        df = df[df[column].eq(target)]
+    if source:
+        df = df[df["Source IP"].eq(source)]
+    for column, choices in filters.items():
+        if choices:
+            df = df[df[column].isin(choices)]
+    lo, hi = bounds
+    if lo:
+        df = df[df[timecol].ge(lo)]
+    if hi:
+        df = df[df[timecol].ne("") & df[timecol].le(hi)]
+    if query.strip() and not df.empty:
+        q = query.strip().lower()
+        matches = pd.Series(False, index=df.index)
+        for name in (
+            "Source IP",
+            "Path",
+            "Host",
+            "User agent",
+            "Request ID",
+            "Reason",
+            "Monitor reasons",
+            "Rules",
+            "Organization",
+            "Country",
+            "ASN",
+            "Result",
+            "Outcome",
+            "Method",
+            "Client HTTP",
+            "Upstream",
+        ):
+            matches |= df[name].str.lower().str.contains(q, regex=False, na=False)
+        df = df[matches]
+    return df
+
+
+def _waf_counts(df):
+    return {
+        "Requests": len(df),
+        "Source IPs": df.loc[df["Source IP"].ne(""), "Source IP"].nunique(),
+        "Passed": int(df["Outcome"].eq("Passed").sum()),
+        "WAF blocks": int(df["Outcome"].eq("WAF block").sum()),
+        "Origin blocks": int(df["Outcome"].eq("Origin block").sum()),
+        "Monitored": int(df["Monitor"].eq("Yes").sum()),
+        "HTTP differences": int(df["Comparison"].eq("Different").sum()),
+    }
+
+
+def _waf_note(df, one=False, demo=False):
+    heading = "[WAF training example]" if demo else "[WAF]"
+    if one:
+        r = df.iloc[0]
+        fields = [
+            heading + " " + r["File"] + " record " + str(r["Record"]),
+            (r["Time (UTC)"] + " UTC") if r["Time (UTC)"] else "Time unavailable",
+            "ID " + r["Request ID"] if r["Request ID"] else "",
+            "Source " + (r["Source IP"] or "unknown"),
+            r["Method"] + " " + r["Host"] + r["Path"],
+            r["Outcome"],
+            "Client HTTP " + (r["Client HTTP"] or "unknown"),
+            "Upstream " + (r["Upstream"].replace(" → ", " -> ") or "unavailable"),
+            "Monitored " + r["Monitor"],
+            "Reason " + r["Reason"] if r["Reason"] else "",
+            "Monitoring " + r["Monitor reasons"] if r["Monitor reasons"] else "",
+            "Rules " + r["Rules"] if r["Rules"] else "",
+        ]
+        return " | ".join(t for t in fields if t.strip())
+    times = df.loc[df["Time (UTC)"].ne(""), "Time (UTC)"]
+    window = str(times.iloc[0]) + " to " + str(times.iloc[-1]) + " UTC" if len(times) else "Time unavailable"
+    counts = _waf_counts(df)
+    outcomes = " | ".join(f"{k} {int(n):,}" for k, n in df["Outcome"].value_counts().items())
+    missing = len(df) - len(times)
+    lines = [
+        f"{heading} Filtered requests {len(df):,} | Unique source IPs {counts['Source IPs']:,}",
+        f"Time range {window}" + (f" | Missing timestamps {missing:,}" if missing else ""),
+        outcomes,
+        f"Monitored {counts['Monitored']:,} (may overlap) | Client vs. last upstream HTTP differences {counts['HTTP differences']:,} | "
+        f"Unavailable comparisons {int(df['Comparison'].eq('Unavailable').sum()):,}",
+    ]
+    for label, column in (("Top source IPs", "Source IP"), ("Top paths", "Path")):
+        top = df.loc[df[column].ne(""), column].value_counts().head(3)
+        if len(top):
+            lines.append(label + " | " + ", ".join(f"{k[:150]} ({v})" for k, v in top.items()))
+    return "\n".join(lines)
+
+
+def _clear_waf(filters_only=False):
+    active_user()
+    state = st.session_state
+    generation = state.get("_waf_generation", 0) + 1
+    for k in list(state):
+        if k.startswith(("_waf_filter_", "_waf_grid_", "_waf_page_") if filters_only else "_waf_"):
+            state.pop(k, None)
+    if not filters_only:
+        state["_waf_generation"] = generation
+
+
+def _waf_add(text):
+    active_user()
+    state = st.session_state
+    current = state.get("report_context", "")
+    combined = "\n\n".join(t for t in (current.rstrip(), text) if t)
+    if text in current:
+        st.info("This entry is already in Incident Report.")
+    elif len(combined) > 6000:
+        st.warning("The report would exceed 6,000 characters. Shorten the notes or copy a shorter excerpt.")
+    else:
+        state["report_context"] = combined
+        _invalidate_pdf()
+        activity("WAF note added")
+        st.success("Added to Incident Report. Review the investigation context before sharing.")
+
+
+def _waf_table(frame, columns, kind):
+    # The selection belongs to this exact view and page, even after a filter change.
+    generation = st.session_state.get("_waf_generation", 0)
+    key = f"{generation}_{kind}_" + hashlib.sha256(frame.index.to_numpy().tobytes()).hexdigest()[:16]
+    page = 1
+    if len(frame) > 500:
+        pages = (len(frame) + 499) // 500
+        page = st.number_input(f"{kind} page (500 rows per page)", 1, pages, step=1, key="_waf_page_" + key)
+    sliced = frame.iloc[(page - 1) * 500 : page * 500]
+    selected = st.dataframe(
+        sliced[columns],
+        hide_index=True,
+        width="stretch",
+        height=min(425, 38 + 35 * len(sliced)),
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"_waf_grid_{key}_{page}",
+    )
+    rows = selected["selection"]["rows"]
+    pos = rows[0] if rows and isinstance(rows[0], int) and 0 <= rows[0] < len(sliced) else 0
+    return sliced.iloc[[pos]], bool(rows)
+
+
+def _waf_overview(df, timecol):
+    with st.expander("Traffic over time and top values"):
+        valid = df.loc[df[timecol].ne(""), timecol]
+        if len(valid):
+            length = {"Minute": 16, "Hour": 13, "Day": 10}[
+                st.radio("Group by", ("Minute", "Hour", "Day"), horizontal=True, key="_waf_filter_bucket")
+            ]
+            counts = valid.str.slice(0, length).value_counts().sort_index()
+            if len(counts) <= 1000:
+                buckets = counts.rename_axis(timecol).reset_index(name="Requests")
+                st.bar_chart(buckets, x=timecol, y="Requests", height=220, color="#19B394")
+                st.caption("Buckets with at least one request are shown in chronological order.")
+            else:
+                st.caption(
+                    "Choose a coarser interval or narrow the time window to display up to 1,000 intervals."
+                )
+        left, right = st.columns(2)
+        for i, column in enumerate(("Source IP", "Path", "Outcome", "Client HTTP", "User agent", "Rules")):
+            top = df.loc[df[column].ne(""), column].value_counts().head(8)
+            if len(top):
+                box = (left, right)[i % 2]
+                box.dataframe(
+                    top.rename_axis(column).reset_index(name="Requests"), width="stretch", hide_index=True
+                )
+
+
+def _waf_requests(batch):
+    df = batch["frame"]
+    ev = st.session_state.get("_ev_index", {})
+    iocs = session_observables(st.session_state)
+    known = (set(ev) | set(iocs)) - {""}
+    c1, c2, c3 = st.columns([2, 2, 1])
+    query = c1.text_input(
+        "Search requests",
+        placeholder="Path, host, rule, user agent, request ID…",
+        max_chars=200,
+        key="_waf_filter_text",
+    )
+    source = c2.text_input(
+        "Exact source IP", placeholder="IPv4 or IPv6", key="_waf_filter_source", max_chars=80
+    ).strip()
+    zone = c3.radio("Display time", ("PHT", "UTC"), horizontal=True, key="_waf_filter_time")
+    timecol = f"Time ({zone})"
+    views = (
+        "All requests",
+        "WAF blocks",
+        "Origin blocks",
+        "Monitored",
+        "Different HTTP statuses",
+        "No upstream status",
+        "Bot flagged",
+        "Challenges",
+        "Session IP matches",
+    )
+    view = st.radio("Quick view", views, horizontal=True, key="_waf_filter_view")
+    with st.expander("Filter by time, outcome, method, host or HTTP status"):
+        c1, c2 = st.columns(2)
+        start = c1.text_input(
+            f"From ({zone})", placeholder="YYYY-MM-DD HH:MM:SS", key="_waf_filter_lo", max_chars=26
+        )
+        end = c2.text_input(
+            f"Through ({zone})", placeholder="YYYY-MM-DD HH:MM:SS", key="_waf_filter_hi", max_chars=26
+        )
+        filters = {}
+        for i, col in enumerate(
+            ("Outcome", "Method", "Client HTTP", "Last upstream", "Host", "Country", "File", "Monitor")
+        ):
+            choices = sorted(set(df[col]) - {""})
+            if len(choices) > 1000:
+                st.caption(f"Use search to narrow {col} values.")
+            elif choices:
+                filters[col] = (c1, c2)[i % 2].multiselect(col, choices, key="_waf_filter_" + col)
+    st.button("Reset WAF filters", key="_waf_reset", on_click=_clear_waf, args=(True,))
+    if source and not _log_ip(source):
+        st.warning("Enter a valid source IP or clear the source IP filter.")
+        return
+    try:
+        bounds = _bounds(start, end, PHT if zone == "PHT" else UTC)
+    except (ValueError, OverflowError):
+        st.warning(
+            "Enter a valid time window in YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS. The end must follow the start."
+        )
+        return
+    shown = _waf_filter(df, view, query, _log_ip(source), filters, timecol, bounds, known)
+    if view == "Session IP matches" and st.session_state.get("_ev_sample") and not batch["demo"]:
+        st.warning("The loaded Windows timeline contains training events. Verify matches with real evidence.")
+    if view == "Session IP matches":
+        st.caption(
+            "Exact source IP matches in the current EVTX index or previous IOC lookups. Check evidence and timing before linking activity."
+        )
+    if shown.empty:
+        st.info("No matching requests. Try another view or reset the filters.")
+        return
+    summary = _waf_counts(shown)
+    st.caption(f"Showing {len(shown):,} of {len(df):,} requests. Monitoring can overlap with any outcome.")
+    for box, (k, v) in zip(st.columns(len(summary)), summary.items()):
+        box.metric(k, f"{v:,}")
+    st.caption(
+        "Outcomes use the exported result and blocked flag. Client HTTP is the response to the client. "
+        "Comparison uses the last upstream status when available. A difference alone cannot establish a successful action."
+    )
+    _waf_overview(shown, timecol)
+    st.markdown("#### Request timeline")
+    st.caption("Select a row to inspect it. CSV and summary use all matching pages.")
+    columns = [
+        timecol,
+        "Source IP",
+        "Method",
+        "Host",
+        "Path",
+        "Outcome",
+        "Client HTTP",
+        "Upstream",
+        "Comparison",
+        "Monitor",
+        "Bot",
+        "Reason",
+        "Rules",
+        "Request ID",
+        "File",
+        "Record",
+    ]
+    chosen, selected = _waf_table(shown, columns, "Requests")
+    left, right = st.columns(2)
+    with left:
+        st.download_button(
+            "Download filtered requests (.csv)",
+            data=_csv_bytes(shown),
+            file_name="waf_training.csv" if batch["demo"] else "waf_requests.csv",
+            mime="text/csv",
+            key="_waf_csv",
+        )
+    with right:
+        if st.button("Add WAF summary to report", key="_waf_summary"):
+            _waf_add(_waf_note(shown, demo=batch["demo"]))
+    r = chosen.iloc[0]
+    with st.container(border=True):
+        st.markdown("#### " + ("Selected request" if selected else "First request on this page"))
+        st.text(
+            f"{r['File']} · Record {r['Record']} · {r['Time (UTC)'] or 'Unknown time'} UTC · {r['Outcome']}"
+        )
+        st.text(" ".join([r["Source IP"], r["Method"], r["Host"] + r["Path"]]))
+        code = r["Client HTTP"] or "unavailable"
+        upstream = r["Upstream"] or "unavailable"
+        st.text(
+            f"Client HTTP {code}   |   Upstream {upstream}   |   Monitored {r['Monitor']}   |   Bot flag {r['Bot']}"
+        )
+        if r["Comparison"] == "Different":
+            st.warning(
+                "Client and last upstream statuses differ. Match the request ID and timestamp with the origin logs."
+            )
+        for col in ("Request ID", "Reason", "Monitor reasons", "Rules", "User agent"):
+            if r[col]:
+                st.text(col + " · " + r[col])
+        if r["Source IP"] in known:
+            st.caption(
+                f"IP overlap in this session · {len(ev.get(r['Source IP'], []))} indexed Windows events · "
+                + ("Prior IOC lookup available" if r["Source IP"] in iocs else "No prior IOC lookup")
+            )
+        with st.expander("All retained request fields"):
+            st.json(r.to_dict())
+        if st.button("Add request to report", key="_waf_one"):
+            _waf_add(_waf_note(chosen, one=True, demo=batch["demo"]))
+    st.caption(
+        "Report buttons append text to the investigation context. Clearing the viewer leaves saved notes intact."
+    )
+
+
+def _waf_other(df):
+    st.markdown("#### Other JSON records")
+    st.caption(
+        "Limited preview of objects outside the request schema. Common sensitive keys are omitted. "
+        "Free text can still contain private information. Nested fields and long values may be shortened."
+    )
+    q = st.text_input("Search other JSON", key="_waf_filter_json", max_chars=200).lower().strip()
+    subset = df[df["Preview"].str.lower().str.contains(q, regex=False, na=False)] if q else df
+    st.caption(f"{len(subset):,} of {len(df):,} records")
+    if not subset.empty:
+        row, _ = _waf_table(subset, ["File", "Record", "Preview"], "Other")
+        st.json(json.loads(row.iloc[0]["Preview"]), expanded=2)
+
+
+def _waf_ui():
+    st.subheader("WAF / JSON investigation")
+    st.caption(
+        "Inspect Reblaze exports, compare HTTP responses and correlate source IPs with this session. No automatic external lookups."
+    )
+    st.info(
+        "Streamlit receives the selected file. Use only approved data. For sensitive exports, run prepare_reblaze.py on your computer first and review the reduced file before uploading."
+    )
+    state = st.session_state
+    gen = state.get("_waf_generation", 0)
+    files = st.file_uploader(
+        "Reblaze or JSON logs",
+        type=["json", "jsonl", "ndjson"],
+        accept_multiple_files=True,
+        key=f"_waf_upload_{gen}",
+        help="Up to 12 files, 32 MiB and 50,000 records total. Import replaces this view.",
+    )
+    a, b, c, d = st.columns([1.5, 1.1, 1.25, 1.2], vertical_alignment="bottom")
+    assume = a.radio("Timestamps without zone", ("UTC", "PHT"), horizontal=True, key="_waf_assume")
+    load = b.button("Parse JSON", type="primary", disabled=not files, key="_waf_parse")
+    demo = c.button("Load WAF example", key="_waf_example")
+    d.button(
+        "Clear WAF data",
+        key="_waf_clear",
+        on_click=_clear_waf,
+        disabled=not files and "_waf_batch_data" not in state,
+    )
+    if load or demo:
+        active_user()
+        try:
+            if not demo and (len(files) > 12 or sum(f.size for f in files) > WAF_LIMIT_BYTES):
+                raise LogInputError("Choose up to 12 files totaling at most 32 MiB.")
+            with st.spinner("Reading JSON…"):
+                inputs = [("example.json", _waf_demo())] if demo else [(f.name, f.getvalue()) for f in files]
+                batch = _waf_batch(inputs, assume == "UTC")
+        except LogInputError as exc:
+            st.error(str(exc) + " No data was replaced.")
+        else:
+            _clear_waf()
+            state["_waf_batch_data"] = batch
+            activity("WAF training example opened" if batch["demo"] else "JSON logs parsed")
+            st.rerun()
+    if "_waf_batch_data" not in state:
+        st.caption(
+            "Supports JSON objects, arrays, common record wrappers and JSON Lines. Try the six-request example first."
+        )
+        return
+    batch = state["_waf_batch_data"]
+    if batch["demo"]:
+        st.warning("Includes synthetic training traffic. Clear it before starting a real investigation.")
+    if files:
+        st.caption("Displaying the previous import until you choose Parse JSON.")
+    for msg in batch["notices"]:
+        st.warning(msg)
+    with st.expander("Imported files and handling"):
+        st.dataframe(pd.DataFrame(batch["sources"]), hide_index=True, width="stretch")
+        st.caption(
+            f"Files follow upload order. SHA-256 covers uploaded bytes. Timestamps without an offset use {batch['assumed']}. "
+            "Exact duplicate files are skipped. Repeated requests across different files count separately. "
+            "The request view omits raw headers, query strings, cookies, request bodies and trigger values. "
+            "Some path segments and long fields are shortened or hidden. Verify details against the original export."
+        )
+    if not batch["frame"].empty:
+        _waf_requests(batch)
+    if not batch["other"].empty:
+        _waf_other(batch["other"])
+
+
+with waf_tab:
+    _waf_ui()
+
+
 # --- TAB 4: INCIDENT REPORT GENERATION ---
 NOTE_FORMAT = "soc-investigation-notes/v1"
 CASE_STATES = ("Open", "Investigating", "Awaiting validation", "Contained", "Closed")
@@ -2581,9 +3797,9 @@ def _report_ui():
                     args=(entry,),
                 )
     else:
-        st.caption("Select a row in EVTX Forensics and choose Add event to report to include its summary.")
+        st.caption("Use EVTX Forensics to select events or WAF / JSON to add request details and summaries to the investigation context.")
     demo = state.get("_ev_sample", False)
-    if demo or any(f["Source"] == "Training example" for f in doc["events"]):
+    if demo or "[WAF training example]" in doc["context"] or any(f["Source"] == "Training example" for f in doc["events"]):
         st.warning("Includes training data. Start a new investigation below before using real evidence.")
     st.caption(
         "The PDF includes the current analyst, notes, selected summaries, this session’s IOC results "
@@ -2645,5 +3861,5 @@ with tab4:
 
 
 if identity["admin"]:
-    with _tabs[4]:
+    with _tabs[-1]:
         show_admin()

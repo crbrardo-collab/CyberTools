@@ -4,9 +4,8 @@ from io import BytesIO
 from xml.sax.saxutils import escape
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import A4
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle
 
 PHT = timezone(timedelta(hours=8), 'PHT')
 def now_pht():
@@ -68,7 +67,11 @@ def generate_pdf(report_data, evtx_df=None, meta=None):
     heading('01  Executive assessment')
     add(f'Scope: {len(items)} unique direct indicator(s)' + (f'; {bulk.get("total_scanned",0)} bulk entries attempted' if bulk else '') + (f'; {len(evtx_df)} uploaded event records' if has_evtx else '') + '.')
     add('Reputation findings alone do not confirm an incident. Incident priority and business impact require internal evidence and analyst validation.')
-    if not (items or bulk or has_evtx): add('No investigation evidence has been recorded.')
+    if not (items or bulk or has_evtx):
+        if '[WAF]' in meta.get('context','') or '[WAF training example]' in meta.get('context',''):
+            add('WAF findings appear in analyst context. Validate them with the original request and application logs.')
+        else:
+            add('No direct IOC, bulk scan or Windows event data has been loaded.')
     if meta.get('context'): add('Analyst context: '+meta['context'])
     if items:
         heading('02  Indicator findings')
